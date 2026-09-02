@@ -26,11 +26,14 @@ import {
   History,
   RotateCcw,
   Lock,
-  Send
+  Send,
+  UserCheck,
+  ClipboardList
 } from 'lucide-react';
 import { DocumentTypeConfig, SystemSettings, FileVersion, HistoryEntry, StorageLocationNode } from '../types';
-import { cn } from '../lib/utils';
+import { cn, toLocationArray } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
+import { canCompleteDocument } from '../../backend/authz';
 
 // Flattens a Kho > Tủ > Ngăn/Hộc subtree into an ordered, depth-tagged list so
 // it can be rendered as indented <option>s inside a single <optgroup> (HTML
@@ -47,10 +50,13 @@ const schema = z.object({
   dateIssued: z.string().min(1, 'Vui lòng chọn ngày ban hành'),
   expiryDate: z.string().optional(),
   physicalLocation: z.string().optional(),
-  digitalLocation: z.string().optional(),
+  digitalLocation: z.array(z.string()).optional(),
   fileUrl: z.string().optional(),
   partnerAbbreviation: z.string().optional(),
   sender: z.string().optional(),
+  receiver: z.string().optional(),
+  signerName: z.string().optional(),
+  signerTitle: z.string().optional(),
   receivedDate: z.string().optional(),
   editReason: z.string().optional(),
   confidentiality: z.string().optional(),
@@ -65,9 +71,13 @@ interface Props {
   onSuccess: () => void;
   initialData?: any;
   defaultType?: string;
+  // Restrict the type-selector to types marked requiresNumber:false (used by
+  // the "Thêm tài liệu khác" flow) — everything else about the form is
+  // identical to a normal numbered document.
+  onlyOtherTypes?: boolean;
 }
 
-export default function DocumentForm({ onSuccess, initialData, defaultType }: Props) {
+export default function DocumentForm({ onSuccess, initialData, defaultType, onlyOtherTypes }: Props) {
   const [loading, setLoading] = useState(false);
   const [generatingId, setGeneratingId] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -82,6 +92,78 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
   const [scanStream, setScanStream] = useState<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Phân công xử lý văn bản đến (Nghị định 30/2020, Điều 26-28) — a separate
+  // action from the main form save, so it can be updated any time regardless
+  // of whether the content itself is still editable.
+  const [assignableUsers, setAssignableUsers] = useState<any[]>([]);
+  const [assignedToUserId, setAssignedToUserId] = useState<string>(initialData?.assignedToUserId ? String(initialData.assignedToUserId) : '');
+  const [processingDeadline, setProcessingDeadline] = useState(initialData?.processingDeadline?.split('T')[0] || '');
+  const [directive, setDirective] = useState(initialData?.directive || '');
+  const [savingAssignment, setSavingAssignment] = useState(false);
+  const [togglingResolved, setTogglingResolved] = useState(false);
+  const [contentResolved, setContentResolved] = useState(!!initialData?.contentResolved);
+
+  // Advisory edit-lock: warns when someone else already has this document
+  // open, without blocking either person from saving.
+  const [editLockWarning, setEditLockWarning] = useState<{ lockedByName: string; lockedAt: string } | null>(null);
+
+  useEffect(() => {
+    if (!initialData?.id) return;
+    const tryLock = async () => {
+      try {
+        const result = await apiService.lockDocument(initialData.id);
+        setEditLockWarning(result.locked ? { lockedByName: result.lockedByName, lockedAt: result.lockedAt } : null);
+      } catch {
+        // advisory only — a failed lock call shouldn't block editing
+      }
+    };
+    tryLock();
+    const interval = setInterval(tryLock, 4 * 60 * 1000);
+    return () => {
+      clearInterval(interval);
+      apiService.unlockDocument(initialData.id);
+    };
+  }, [initialData?.id]);
+
+  // Informational duplicate-number check — only meaningful while the number
+  // field is actually editable (manually-entered incoming documents).
+  const [duplicateWarning, setDuplicateWarning] = useState<{ number: string; title: string } | null>(null);
+  const handleNumberBlur = async (value: string) => {
+    if (initialData?.id || selectedType !== 'VAN_BAN_DEN' || !value?.trim()) { setDuplicateWarning(null); return; }
+    const match: any = await apiService.checkDuplicateNumber(value.trim());
+    setDuplicateWarning(match);
+  };
+
+  const handleSaveAssignment = async () => {
+    if (!initialData?.id) return;
+    setSavingAssignment(true);
+    try {
+      await apiService.assignDocument(initialData.id, {
+        assignedToUserId: assignedToUserId ? Number(assignedToUserId) : null,
+        processingDeadline: processingDeadline || null,
+        directive
+      });
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi phân công xử lý văn bản.');
+    } finally {
+      setSavingAssignment(false);
+    }
+  };
+
+  const handleToggleResolved = async () => {
+    if (!initialData?.id) return;
+    setTogglingResolved(true);
+    try {
+      const next = !contentResolved;
+      await apiService.resolveDocumentContent(initialData.id, next);
+      setContentResolved(next);
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi cập nhật trạng thái giải quyết.');
+    } finally {
+      setTogglingResolved(false);
+    }
+  };
 
   const currentUser = JSON.parse(localStorage.getItem('user') || '{}');
 
@@ -129,7 +211,8 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
       confidentiality: initialData.confidentiality || 'Thường',
       retentionPeriod: initialData.retentionPeriod || 'Vĩnh viễn',
       version: initialData.version || '1.0',
-      isoStatus: initialData.isoStatus || 'Đang hiệu lực'
+      isoStatus: initialData.isoStatus || 'Đang hiệu lực',
+      digitalLocation: toLocationArray(initialData.digitalLocation)
     } : {
       type: defaultType || '',
       number: '',
@@ -146,6 +229,7 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
     const unsubTypes = subscribeToDocumentTypes(setDocTypes);
     const unsubSettings = subscribeToSettings(setSettings);
     const unsubLocations = subscribeToStorageLocations(setStorageLocations);
+    apiService.getAssignableUsers().then(setAssignableUsers).catch(() => {});
     return () => {
       unsubTypes();
       unsubSettings();
@@ -163,15 +247,29 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
         confidentiality: initialData.confidentiality || 'Thường',
         retentionPeriod: initialData.retentionPeriod || 'Vĩnh viễn',
         version: initialData.version || '1.0',
-        isoStatus: initialData.isoStatus || 'Đang hiệu lực'
+        isoStatus: initialData.isoStatus || 'Đang hiệu lực',
+        digitalLocation: toLocationArray(initialData.digitalLocation)
       });
     }
   }, [initialData, reset]);
 
   const selectedType = watch('type');
+  const numberFieldProps = register('number');
   const partnerAbbreviation = watch('partnerAbbreviation');
   const fileUrl = watch('fileUrl');
   const physicalLocation = watch('physicalLocation');
+  const selectedTypeConfig = docTypes.find(t => t.id === selectedType);
+  const visibleDocTypes = onlyOtherTypes ? docTypes.filter(t => t.requiresNumber === false) : docTypes;
+
+  // Who may attach the scanned (stamped) hard copy — and thus complete this
+  // document — mirrors backend authz.canCompleteDocument: department
+  // self-service, Admin-only for the shared/company pool. For a new document
+  // the department is whatever the selected type belongs to; for an existing
+  // one it's the document's own department.
+  const effectiveDepartmentId = initialData
+    ? (initialData.departmentId ?? null)
+    : (docTypes.find(t => t.id === selectedType)?.departmentId ?? null);
+  const canUploadScan = canCompleteDocument(currentUser, { departmentId: effectiveDepartmentId });
 
   // Set default physical location and digital folder when type changes (only for new docs)
   useEffect(() => {
@@ -180,10 +278,10 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
       if (typeConfig?.defaultFolder) {
         const folder = settings.storageFolders?.find(f => f.id === typeConfig.defaultFolder || f.name === typeConfig.defaultFolder);
         if (folder) {
-          setValue('digitalLocation', folder.id);
+          setValue('digitalLocation', [folder.id]);
           setValue('physicalLocation', folder.physicalLocation);
         } else {
-          setValue('digitalLocation', typeConfig.defaultFolder);
+          setValue('digitalLocation', [typeConfig.defaultFolder]);
           setValue('physicalLocation', typeConfig.defaultFolder);
         }
       }
@@ -204,14 +302,14 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
   // Sync physical and digital locations (only if no structured storage folders configured)
   useEffect(() => {
     if (physicalLocation && !fileUrl && (!settings?.storageFolders || settings.storageFolders.length === 0)) {
-      setValue('digitalLocation', physicalLocation);
+      setValue('digitalLocation', [physicalLocation]);
     }
   }, [physicalLocation, fileUrl, setValue, settings]);
 
   // Update digital location when file is uploaded
   useEffect(() => {
     if (fileUrl) {
-      setValue('digitalLocation', fileUrl);
+      setValue('digitalLocation', [fileUrl]);
     }
   }, [fileUrl, setValue]);
 
@@ -355,7 +453,7 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
       onSuccess();
     } catch (error: any) {
       console.error('Error saving document:', error.message || error);
-      alert('Lỗi khi lưu văn bản. Vui lòng thử lại.');
+      alert(error?.message || 'Lỗi khi lưu văn bản. Vui lòng thử lại.');
     } finally {
       setLoading(false);
     }
@@ -370,7 +468,7 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
           </div>
           <div>
             <h2 className="text-lg font-bold text-slate-900">
-              {initialData ? 'Chỉnh sửa văn bản' : (defaultType === 'VAN_BAN_DEN' ? 'Thêm văn bản đến' : 'Thêm văn bản đi')}
+              {initialData ? 'Chỉnh sửa văn bản' : (onlyOtherTypes ? 'Thêm tài liệu khác' : (defaultType === 'VAN_BAN_DEN' ? 'Thêm văn bản đến' : 'Thêm văn bản đi'))}
             </h2>
             <p className="text-xs text-slate-400 font-medium tracking-wide">
               {initialData ? 'Cập nhật thông tin văn bản' : 'Điền thông tin chi tiết bên dưới'}
@@ -430,6 +528,18 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
         </div>
       )}
 
+      {editLockWarning && (
+        <div className="mx-8 mt-6 p-4 bg-amber-50 border border-amber-100 rounded-2xl flex items-start gap-3">
+          <Lock className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <p className="text-xs font-bold text-amber-800">
+              {editLockWarning.lockedByName} đang mở văn bản này để chỉnh sửa (lúc {new Date(editLockWarning.lockedAt).toLocaleString('vi-VN')}).
+            </p>
+            <p className="text-[11px] text-amber-600 mt-0.5">Bạn vẫn có thể tiếp tục, nhưng nên trao đổi trước để tránh ghi đè thay đổi của nhau.</p>
+          </div>
+        </div>
+      )}
+
       <form onSubmit={handleSubmit(onSubmit, (errs) => console.log('Form validation errors:', Object.keys(errs)))} className="p-8 space-y-8 overflow-y-auto">
         <fieldset disabled={isLocked} className={cn(isLocked && 'opacity-60')}>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-12">
@@ -442,9 +552,9 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
 
             <div className="space-y-4">
               <div>
-                <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Loại văn bản</label>
+                <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">{onlyOtherTypes ? 'Loại tài liệu' : 'Loại văn bản'}</label>
                 <div className="grid grid-cols-2 gap-2">
-                  {docTypes.map((type) => (
+                  {visibleDocTypes.map((type) => (
                     <button
                       key={type.id}
                       type="button"
@@ -465,9 +575,11 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
                       </span>
                     </button>
                   ))}
-                  {docTypes.length === 0 && (
+                  {visibleDocTypes.length === 0 && (
                     <div className="col-span-2 py-3 px-4 bg-slate-50 rounded-2xl text-[10px] text-slate-400 italic text-center border border-dashed border-slate-200">
-                      Chưa có loại văn bản nào. Vui lòng cấu hình trong Cấu hình hệ thống.
+                      {onlyOtherTypes
+                        ? 'Chưa có loại tài liệu nào không cần số hiệu. Vui lòng cấu hình trong Cấu hình hệ thống.'
+                        : 'Chưa có loại văn bản nào. Vui lòng cấu hình trong Cấu hình hệ thống.'}
                     </div>
                   )}
                 </div>
@@ -485,21 +597,38 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
               </div>
 
               <div>
-                <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Mã số hệ thống</label>
+                <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">
+                  {selectedTypeConfig?.requiresNumber === false ? 'Mã nội bộ (tự động)' : 'Mã số hệ thống'}
+                </label>
                 <div className="relative">
-                  <input 
-                    {...register('number')}
-                    readOnly={selectedType !== 'VAN_BAN_DEN'}
+                  <input
+                    {...numberFieldProps}
+                    onBlur={(e) => { numberFieldProps.onBlur(e); handleNumberBlur(e.target.value); }}
+                    readOnly={!!initialData || selectedType !== 'VAN_BAN_DEN'}
                     className={cn(
                       "w-full border-none py-3 px-4 rounded-2xl text-sm font-mono font-bold transition-all",
-                      selectedType === 'VAN_BAN_DEN' 
-                        ? "bg-white ring-1 ring-slate-200 focus:ring-2 focus:ring-blue-500/20 text-slate-900" 
+                      !initialData && selectedType === 'VAN_BAN_DEN'
+                        ? "bg-white ring-1 ring-slate-200 focus:ring-2 focus:ring-blue-500/20 text-slate-900"
                         : "bg-slate-50 text-slate-600"
                     )}
-                    placeholder={selectedType === 'VAN_BAN_DEN' ? "Nhập mã số văn bản đến..." : ""}
+                    placeholder={!initialData && selectedType === 'VAN_BAN_DEN' ? "Nhập mã số văn bản đến..." : ""}
                   />
                   {generatingId && <Loader2 className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 animate-spin text-blue-600" />}
                 </div>
+                {!!initialData ? (
+                  <p className="text-[10px] text-slate-400 mt-1.5 ml-1 italic flex items-center gap-1">
+                    <Lock className="w-3 h-3" /> {selectedTypeConfig?.requiresNumber === false ? 'Mã nội bộ' : 'Số văn bản'} đã khóa kể từ khi lưu, không thể chỉnh sửa.
+                  </p>
+                ) : selectedTypeConfig?.requiresNumber === false && (
+                  <p className="text-[10px] text-slate-400 mt-1.5 ml-1 italic">
+                    * Tài liệu này không có số hiệu chính thức — đây chỉ là mã nội bộ để tra cứu và dán nhãn QR.
+                  </p>
+                )}
+                {duplicateWarning && (
+                  <p className="text-[10px] text-red-500 mt-1.5 ml-1 font-medium flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3 shrink-0" /> Số hiệu này đã dùng cho văn bản "{duplicateWarning.title}" — kiểm tra lại để tránh nhập trùng.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -558,11 +687,111 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
               {selectedType === 'VAN_BAN_DEN' && (
                 <div>
                   <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Nơi gửi / Cơ quan ban hành</label>
-                  <input 
+                  <input
                     {...register('sender')}
                     className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
                     placeholder="Nhập tên cơ quan hoặc cá nhân gửi..."
                   />
+                </div>
+              )}
+
+              {selectedType === 'VAN_BAN_DEN' && initialData && (
+                <div className="pt-6 border-t border-slate-100 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ClipboardList className="w-4 h-4 text-blue-600" />
+                      <span className="text-[10px] bg-blue-50 text-blue-700 px-3 py-1 rounded-full font-bold uppercase tracking-wider border border-blue-100">Phân công & tiến độ xử lý</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleResolved}
+                      disabled={togglingResolved}
+                      className={cn(
+                        "flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-bold uppercase transition-all disabled:opacity-50",
+                        contentResolved ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200" : "bg-orange-100 text-orange-700 hover:bg-orange-200"
+                      )}
+                      title="Trạng thái này độc lập với việc đính kèm bản scan"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      {contentResolved ? 'Đã giải quyết nội dung' : 'Chưa giải quyết nội dung'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Người xử lý</label>
+                      <select
+                        value={assignedToUserId}
+                        onChange={(e) => setAssignedToUserId(e.target.value)}
+                        className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all appearance-none"
+                      >
+                        <option value="">-- Chưa phân công --</option>
+                        {assignableUsers.map(u => (
+                          <option key={u.id} value={u.id}>{u.full_name || u.username}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Hạn xử lý</label>
+                      <input
+                        type="date"
+                        value={processingDeadline}
+                        onChange={(e) => setProcessingDeadline(e.target.value)}
+                        className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Ý kiến chỉ đạo</label>
+                    <textarea
+                      value={directive}
+                      onChange={(e) => setDirective(e.target.value)}
+                      rows={2}
+                      className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none resize-none transition-all"
+                      placeholder="Ý kiến chỉ đạo của lãnh đạo..."
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSaveAssignment}
+                    disabled={savingAssignment}
+                    className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {savingAssignment ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    Lưu phân công
+                  </button>
+                </div>
+              )}
+
+              {selectedType && selectedType !== 'VAN_BAN_DEN' && !onlyOtherTypes && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Người ký</label>
+                      <input
+                        {...register('signerName')}
+                        className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                        placeholder="Họ tên người ký..."
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Chức vụ người ký</label>
+                      <input
+                        {...register('signerTitle')}
+                        className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                        placeholder="Ví dụ: Giám đốc..."
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Nơi nhận</label>
+                    <textarea
+                      {...register('receiver')}
+                      rows={2}
+                      className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none resize-none transition-all"
+                      placeholder="Các cơ quan, đơn vị nhận văn bản này..."
+                    />
+                  </div>
                 </div>
               )}
 
@@ -688,52 +917,74 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
 
               <div>
                 <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Thư mục lưu trữ số</label>
-                <div className="relative">
-                  <HardDrive className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <div className="relative w-full">
-                    <select 
-                      value={watch('digitalLocation') || ''}
-                      onChange={(e) => {
-                        const selectedFolderId = e.target.value;
-                        setValue('digitalLocation', selectedFolderId);
-                        // Auto update physical location to the one configured for this folder
-                        const folder = (settings?.storageFolders || []).find(f => f.id === selectedFolderId || f.name === selectedFolderId);
-                        if (folder) {
-                          setValue('physicalLocation', folder.physicalLocation);
-                        }
-                      }}
-                      className="w-full bg-slate-50 border-none py-3 pl-12 pr-8 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500/10 outline-none transition-all appearance-none font-semibold text-slate-800"
-                    >
-                      <option value="">-- Chọn thư mục lưu trữ số --</option>
-                      {(settings?.storageFolders || [
+                <p className="text-[10px] text-slate-400 mb-2 ml-1">
+                  Có thể chọn nhiều hồ sơ cùng lúc — ví dụ một công văn đến vừa thuộc hồ sơ "Công văn đến" vừa thuộc hồ sơ "PCCC".
+                </p>
+                {(() => {
+                  const folderOptions = (settings?.storageFolders && settings.storageFolders.length > 0)
+                    ? settings.storageFolders
+                    : [
                         { id: 'cong_van_den', name: 'Công văn đến', physicalLocation: 'Kho A / Tủ 1' },
                         { id: 'cong_van_di', name: 'Công văn đi', physicalLocation: 'Kho A / Tủ 2' },
                         { id: 'quyet_dinh', name: 'Quyết định', physicalLocation: 'Kho B / Tủ 1' },
                         { id: 'thong_bao', name: 'Thông báo', physicalLocation: 'Kho B / Tủ 2' },
                         { id: 'van_ban_den', name: 'Văn bản đến bên ngoài', physicalLocation: 'Kho A / Tủ 3' }
-                      ]).map(folder => (
-                        <option key={folder.id} value={folder.id}>{folder.name}</option>
-                      ))}
-                    </select>
-                    <ChevronDown className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
-                  </div>
-                </div>
-                {watch('digitalLocation') && (() => {
-                  const folder = (settings?.storageFolders || []).find(f => f.id === watch('digitalLocation'));
-                  if (folder) {
-                    return (
-                      <p className="text-[10px] text-blue-600 font-bold mt-1.5 ml-1 flex items-center gap-1">
-                        <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-600"></span>
-                        Vị trí vật lý tương ứng: {folder.physicalLocation}
-                      </p>
-                    );
-                  }
-                  return null;
+                      ];
+                  const selectedIds: string[] = watch('digitalLocation') || [];
+                  return (
+                    <div className="flex flex-wrap gap-2">
+                      {folderOptions.map(folder => {
+                        const isSelected = selectedIds.includes(folder.id);
+                        const isClosed = !!(folder as any).closedAt;
+                        return (
+                          <button
+                            type="button"
+                            key={folder.id}
+                            disabled={isClosed}
+                            title={isClosed ? 'Hồ sơ đã đóng — không thể gắn/gỡ văn bản' : undefined}
+                            onClick={() => {
+                              if (isClosed) return;
+                              const next = isSelected ? selectedIds.filter(id => id !== folder.id) : [...selectedIds, folder.id];
+                              setValue('digitalLocation', next);
+                              if (!isSelected) setValue('physicalLocation', folder.physicalLocation);
+                            }}
+                            className={cn(
+                              "flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all",
+                              isClosed
+                                ? "bg-slate-50 text-slate-300 border-transparent cursor-not-allowed"
+                                : isSelected ? "bg-blue-600 text-white border-blue-600" : "bg-slate-50 text-slate-600 border-transparent hover:border-blue-200"
+                            )}
+                          >
+                            {isClosed ? <Lock className="w-3.5 h-3.5" /> : <HardDrive className="w-3.5 h-3.5" />}
+                            {folder.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+                {(watch('digitalLocation') || []).length > 0 && (() => {
+                  const locs = (settings?.storageFolders || []).filter(f => (watch('digitalLocation') || []).includes(f.id));
+                  if (locs.length === 0) return null;
+                  return (
+                    <p className="text-[10px] text-blue-600 font-bold mt-1.5 ml-1 flex items-center gap-1">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-600"></span>
+                      Vị trí vật lý tương ứng: {locs.map(f => f.physicalLocation).join(' · ')}
+                    </p>
+                  );
                 })()}
               </div>
 
               <div>
                 <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Đính kèm file scan</label>
+                {selectedType && !canUploadScan && !fileUrl && (
+                  <p className="text-[10px] text-orange-600 font-medium mb-2 ml-1 flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    {effectiveDepartmentId
+                      ? 'Chỉ nhân viên phòng ban này (hoặc quản trị viên) được đính kèm bản scan.'
+                      : 'Chỉ quản trị viên được đính kèm bản scan cho văn bản dùng chung công ty — sau khi đã đối chiếu và đóng dấu bản cứng.'}
+                  </p>
+                )}
                 <div className="space-y-3">
                   {fileUrl ? (
                     <div className="p-4 bg-green-50 border border-green-100 rounded-2xl flex items-center justify-between">
@@ -759,54 +1010,54 @@ export default function DocumentForm({ onSuccess, initialData, defaultType }: Pr
                       <div className="grid grid-cols-2 gap-3">
                         <label className={cn(
                           "flex flex-col items-center justify-center gap-2 p-6 border-2 border-dashed rounded-2xl transition-all group",
-                          selectedType 
-                            ? "bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-400 cursor-pointer" 
+                          selectedType && canUploadScan
+                            ? "bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-400 cursor-pointer"
                             : "bg-slate-100 border-slate-100 cursor-not-allowed"
                         )}>
                           <div className={cn(
                             "w-10 h-10 rounded-xl flex items-center justify-center shadow-sm transition-transform",
-                            selectedType ? "bg-white group-hover:scale-110" : "bg-slate-200"
+                            selectedType && canUploadScan ? "bg-white group-hover:scale-110" : "bg-slate-200"
                           )}>
-                            <FileUp className={cn("w-5 h-5", selectedType ? "text-blue-600" : "text-slate-400")} />
+                            <FileUp className={cn("w-5 h-5", selectedType && canUploadScan ? "text-blue-600" : "text-slate-400")} />
                           </div>
-                          <span className={cn("text-[10px] font-bold uppercase", selectedType ? "text-slate-500" : "text-slate-400")}>Tải PDF/Ảnh</span>
-                          <input type="file" accept="application/pdf,image/*" className="hidden" onChange={handleFileUpload} disabled={!selectedType} />
+                          <span className={cn("text-[10px] font-bold uppercase", selectedType && canUploadScan ? "text-slate-500" : "text-slate-400")}>Tải PDF/Ảnh</span>
+                          <input type="file" accept="application/pdf,image/*" className="hidden" onChange={handleFileUpload} disabled={!selectedType || !canUploadScan} />
                         </label>
-                        
-                        <button 
+
+                        <button
                           type="button"
                           onClick={startScanner}
-                          disabled={!selectedType}
+                          disabled={!selectedType || !canUploadScan}
                           className={cn(
                             "flex flex-col items-center justify-center gap-2 p-6 border-2 border-dashed rounded-2xl transition-all group",
-                            selectedType 
-                              ? "bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-400" 
+                            selectedType && canUploadScan
+                              ? "bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-400"
                               : "bg-slate-100 border-slate-100 cursor-not-allowed"
                           )}
                         >
                           <div className={cn(
                             "w-10 h-10 rounded-xl flex items-center justify-center shadow-sm transition-transform",
-                            selectedType ? "bg-white group-hover:scale-110" : "bg-slate-200"
+                            selectedType && canUploadScan ? "bg-white group-hover:scale-110" : "bg-slate-200"
                           )}>
-                            <Camera className={cn("w-5 h-5", selectedType ? "text-blue-600" : "text-slate-400")} />
+                            <Camera className={cn("w-5 h-5", selectedType && canUploadScan ? "text-blue-600" : "text-slate-400")} />
                           </div>
-                          <span className={cn("text-[10px] font-bold uppercase", selectedType ? "text-slate-500" : "text-slate-400")}>Quét Camera</span>
+                          <span className={cn("text-[10px] font-bold uppercase", selectedType && canUploadScan ? "text-slate-500" : "text-slate-400")}>Quét Camera</span>
                         </button>
                       </div>
 
-                        <button 
+                        <button
                           type="button"
                           onClick={handlePhysicalScan}
-                          disabled={!selectedType}
+                          disabled={!selectedType || !canUploadScan}
                           className={cn(
                             "w-full flex items-center justify-center gap-3 p-4 border-2 border-dashed rounded-2xl transition-all group mt-3",
-                            selectedType 
-                              ? "bg-blue-50 border-blue-200 hover:bg-blue-100 hover:border-blue-400" 
+                            selectedType && canUploadScan
+                              ? "bg-blue-50 border-blue-200 hover:bg-blue-100 hover:border-blue-400"
                               : "bg-slate-100 border-slate-100 cursor-not-allowed"
                           )}
                         >
-                          <HardDrive className={cn("w-5 h-5", selectedType ? "text-blue-600" : "text-slate-400")} />
-                          <span className={cn("text-xs font-bold uppercase", selectedType ? "text-blue-700" : "text-slate-400")}>Lấy file mới nhất từ máy quét (Thư mục Scan)</span>
+                          <HardDrive className={cn("w-5 h-5", selectedType && canUploadScan ? "text-blue-600" : "text-slate-400")} />
+                          <span className={cn("text-xs font-bold uppercase", selectedType && canUploadScan ? "text-blue-700" : "text-slate-400")}>Lấy file mới nhất từ máy quét (Thư mục Scan)</span>
                         </button>
                     </>
                   )}

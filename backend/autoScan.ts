@@ -7,12 +7,31 @@
 import fs from 'fs';
 import path from 'path';
 import Tesseract from 'tesseract.js';
+import { PDFParse } from 'pdf-parse';
 import { DocumentRepository, WorkflowRepository } from './repositories.js';
-import { SettingsService } from './services.js';
+import { SettingsService, safeCopyFileSync } from './services.js';
+import { hashFile, loadCache, saveCacheEntry } from './fileHashCache.js';
+import { uploadFileToGemini, deleteGeminiFile, truncatePdfToFirstPages } from './geminiFileUpload.js';
+
+const OCR_CACHE_FILENAME = '.ai_ocr_cache.json';
+// Below this length, a PDF's embedded text layer is treated as "not really
+// there" (e.g. just a couple of stray characters) rather than a genuine
+// digital text layer worth trusting over an AI read.
+const MIN_USABLE_PDF_TEXT_LENGTH = 20;
 
 const AUTO_SCAN_INTERVAL_MS = 30_000;
 const PROCESSED_SUBDIR = 'da_xu_ly';
 const OCR_EXTS = ['.jpg', '.jpeg', '.png'];
+
+// Windows/network-share housekeeping files (thumbnail cache, folder config)
+// are not scans — without this filter they sit in the pending list forever
+// since nothing will ever match them, and digitize.ts would waste a Gemini
+// call trying to read one as a document.
+const JUNK_FILE_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store']);
+export function isJunkFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return JUNK_FILE_NAMES.has(lower) || lower.startsWith('.') || lower.startsWith('~$');
+}
 
 function normalizeForMatch(s: string): string {
   // NFD-decompose so accented Vietnamese letters split into base + combining
@@ -32,15 +51,100 @@ function incrementVersion(version: string): string {
   return `${m[1]}${m[2]}.${parseInt(m[3], 10) + 1}`;
 }
 
-async function ocrIfImage(filePath: string): Promise<string> {
-  if (!OCR_EXTS.includes(path.extname(filePath).toLowerCase())) return '';
+// pdf-parse inserts a "-- N of M --" separator between pages regardless of
+// whether a page actually has any text — a pure-image scan (the common
+// case here) comes back as nothing but these separators strung together,
+// which would otherwise read as "found a text layer" once it has enough
+// pages to clear the length threshold, even though there's no real content.
+function stripPdfPageMarkers(text: string): string {
+  return text.replace(/--\s*\d+\s*of\s*\d+\s*--/g, '').trim();
+}
+
+// Many scanners already embed a searchable text layer when they save to
+// PDF — reading that costs nothing and needs no network call at all, so
+// it's always worth trying before paying for an AI read.
+async function extractPdfTextLocally(filePath: string): Promise<string> {
+  const parser = new PDFParse({ data: fs.readFileSync(filePath) });
   try {
-    const { data: { text } } = await Tesseract.recognize(filePath, 'vie');
-    return text || '';
+    const result = await parser.getText();
+    return stripPdfPageMarkers(result.text || '');
   } catch (err) {
-    console.error('Auto-scan OCR error:', err);
+    console.error('Auto-scan: lỗi đọc lớp chữ PDF cục bộ:', err);
     return '';
+  } finally {
+    await parser.destroy();
   }
+}
+
+async function extractPdfTextViaGemini(filePath: string, apiKey: string, model: string): Promise<string> {
+  // Company policy: AI never reads past page 2 of a document — cut the file
+  // down before it's ever sent, not just asked nicely to ignore the rest.
+  const truncatedBytes = await truncatePdfToFirstPages(fs.readFileSync(filePath));
+  const fileUri = await uploadFileToGemini(truncatedBytes, path.basename(filePath), apiKey, 'application/pdf');
+  try {
+    const body = {
+      contents: [{
+        parts: [
+          { file_data: { mime_type: 'application/pdf', file_uri: fileUri } },
+          { text: 'Trích xuất nguyên văn toàn bộ nội dung chữ trong tài liệu này, không tóm tắt, không diễn giải, không thêm bình luận.' }
+        ]
+      }],
+      // Without this, the API's default output-length cap can truncate the
+      // transcription partway through a multi-page document.
+      generationConfig: { maxOutputTokens: 65536 }
+    };
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini API lỗi (${res.status}): ${errText.slice(0, 300)}`);
+    }
+    const data: any = await res.json();
+    return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  } finally {
+    await deleteGeminiFile(fileUri, apiKey);
+  }
+}
+
+// Tesseract only reads images — a scanner that outputs PDF (the common
+// case) would otherwise never get a content-based match at all, only
+// filename matching. For PDFs: try the free local text layer first, and
+// only pay for an AI read (at most once per distinct file, via the hash
+// cache) when the PDF turns out to be a pure image scan with no text layer.
+async function extractText(filePath: string, settings: any, scanFolder: string): Promise<string> {
+  const ext = path.extname(filePath).toLowerCase();
+  if (OCR_EXTS.includes(ext)) {
+    try {
+      const { data: { text } } = await Tesseract.recognize(filePath, 'vie');
+      return text || '';
+    } catch (err) {
+      console.error('Auto-scan OCR error:', err);
+      return '';
+    }
+  }
+  if (ext === '.pdf') {
+    const localText = await extractPdfTextLocally(filePath);
+    if (localText.length >= MIN_USABLE_PDF_TEXT_LENGTH) return localText;
+
+    if (!settings.geminiApiKey) return '';
+    try {
+      const hash = hashFile(filePath);
+      const cachePath = path.join(scanFolder, OCR_CACHE_FILENAME);
+      const cache = loadCache(cachePath);
+      if (cache[hash] !== undefined) return cache[hash];
+
+      const aiText = await extractPdfTextViaGemini(filePath, settings.geminiApiKey, settings.geminiModel || 'gemini-2.5-flash');
+      saveCacheEntry(cachePath, hash, aiText);
+      return aiText;
+    } catch (err) {
+      console.error('Auto-scan: lỗi đọc nội dung PDF bằng AI:', err);
+      return '';
+    }
+  }
+  return '';
 }
 
 function findMatchByFilename(fileName: string, docs: any[]): any | null {
@@ -68,20 +172,28 @@ function moveToProcessed(scanFolder: string, fileName: string) {
   }
 }
 
-async function processScanFile(scanFolder: string, fileName: string, docs: any[]): Promise<void> {
+async function processScanFile(scanFolder: string, fileName: string, docs: any[], settings: any): Promise<void> {
   const sourcePath = path.join(scanFolder, fileName);
 
   let matched = findMatchByFilename(fileName, docs);
   let ocrText: string | null = null;
 
+  // Reading PDF content via Gemini is a real, billed API call per file —
+  // never worth making when there is no document with a number at all to
+  // possibly match against (e.g. right after a bulk delete, or before any
+  // document has been created yet). Without this guard, a backlog of
+  // unmatched files would get re-sent to Gemini every single sweep forever.
+  const hasMatchableDocs = docs.some(d => !!d.number);
+
   if (!matched) {
-    ocrText = await ocrIfImage(sourcePath);
+    if (!hasMatchableDocs) return; // nothing to possibly match — skip the AI call entirely
+    ocrText = await extractText(sourcePath, settings, scanFolder);
     matched = findMatchByOcrText(ocrText, docs);
     if (!matched) return; // left in place — retried on the next sweep
   }
 
   if (ocrText === null) {
-    ocrText = await ocrIfImage(sourcePath);
+    ocrText = await extractText(sourcePath, settings, scanFolder);
   }
 
   const hadFileBefore = !!matched.fileUrl;
@@ -106,8 +218,12 @@ async function processScanFile(scanFolder: string, fileName: string, docs: any[]
   const cleanNumber = (matched.number || 'DOC').replace(/\//g, '.');
   const ext = path.extname(fileName) || '.pdf';
   const destFileName = `${cleanNumber}_${Date.now()}${ext}`;
-  const relativePath = path.join('storage', year, month, 'auto_scan', destFileName);
-  fs.copyFileSync(sourcePath, path.join(process.cwd(), relativePath));
+  // file_path stored on the document is always the web-servable "storage/..."
+  // form (see server.ts's /storage static route) — independent of where
+  // STORAGE_PATH actually points on disk, which is why the copy destination
+  // below is built from targetDir (storageRoot-aware), not from this string.
+  const relativePath = path.posix.join('storage', year, month, 'auto_scan', destFileName);
+  safeCopyFileSync(sourcePath, path.join(targetDir, destFileName));
 
   // A genuine content change on a document that already had a file bumps
   // the ISO minor version; a first-time attach just fills in version 1.0 as-is.
@@ -117,6 +233,9 @@ async function processScanFile(scanFolder: string, fileName: string, docs: any[]
     fileUrl: relativePath,
     ocrText: ocrText || matched.ocrText,
     version: newVersion,
+    // The scanned (stamped) hard copy just landed — same rule as a manual
+    // attach: having the file on record is what completes the document.
+    status: 'đã xử lý',
     versions: [
       ...(matched.versions || []),
       {
@@ -132,8 +251,8 @@ async function processScanFile(scanFolder: string, fileName: string, docs: any[]
   await WorkflowRepository.create({
     document_id: matched.id,
     assigned_to: null,
-    action: hadFileBefore ? 'Tự động cập nhật bản scan' : 'Tự động đính kèm bản scan',
-    status: matched.status,
+    action: hadFileBefore ? 'Tự động cập nhật bản scan' : 'Tự động đính kèm bản scan — hoàn thành văn bản',
+    status: 'đã xử lý',
     comment: hadFileBefore
       ? `Khớp tự động với file quét "${fileName}" — nội dung thay đổi, tăng phiên bản lên ${newVersion}`
       : `Khớp tự động với file quét "${fileName}"`
@@ -142,26 +261,38 @@ async function processScanFile(scanFolder: string, fileName: string, docs: any[]
   moveToProcessed(scanFolder, fileName);
 }
 
+// A sweep awaits OCR per file, so with enough pending files it can easily
+// outrun its own 30s interval — without this guard, setInterval would start
+// a second sweep on top of the first, and both would see the same
+// not-yet-matched (or not-yet-moved) files and could double-attach them.
+let sweepInProgress = false;
+
 export async function runAutoScanSweep(): Promise<void> {
-  const settings: any = await SettingsService.getSettings();
-  if (!settings.autoScanEnabled) return;
+  if (sweepInProgress) return;
+  sweepInProgress = true;
+  try {
+    const settings: any = await SettingsService.getSettings();
+    if (!settings.autoScanEnabled) return;
 
-  const scanFolder = settings.scanFolder || path.join(process.cwd(), 'scans');
-  if (!fs.existsSync(scanFolder)) return;
+    const scanFolder = settings.scanFolder || path.join(process.cwd(), 'scans');
+    if (!fs.existsSync(scanFolder)) return;
 
-  const files = fs.readdirSync(scanFolder, { withFileTypes: true })
-    .filter(e => e.isFile())
-    .map(e => e.name);
-  if (files.length === 0) return;
+    const files = fs.readdirSync(scanFolder, { withFileTypes: true })
+      .filter(e => e.isFile() && !isJunkFile(e.name))
+      .map(e => e.name);
+    if (files.length === 0) return;
 
-  const docs = (await DocumentRepository.getAll({})) as any[];
+    const docs = (await DocumentRepository.getAll({})) as any[];
 
-  for (const fileName of files) {
-    try {
-      await processScanFile(scanFolder, fileName, docs);
-    } catch (err) {
-      console.error(`Auto-scan: lỗi khi xử lý file "${fileName}":`, err);
+    for (const fileName of files) {
+      try {
+        await processScanFile(scanFolder, fileName, docs, settings);
+      } catch (err) {
+        console.error(`Auto-scan: lỗi khi xử lý file "${fileName}":`, err);
+      }
     }
+  } finally {
+    sweepInProgress = false;
   }
 }
 
@@ -185,7 +316,7 @@ export async function listPendingScanFiles(): Promise<{ name: string; mtime: str
   const scanFolder = settings.scanFolder || path.join(process.cwd(), 'scans');
   if (!fs.existsSync(scanFolder)) return [];
   return fs.readdirSync(scanFolder, { withFileTypes: true })
-    .filter(e => e.isFile())
+    .filter(e => e.isFile() && !isJunkFile(e.name))
     .map(e => {
       const stat = fs.statSync(path.join(scanFolder, e.name));
       return { name: e.name, mtime: stat.mtime.toISOString() };

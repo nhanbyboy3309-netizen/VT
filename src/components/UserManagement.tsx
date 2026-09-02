@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
+import CollapsibleSection from './CollapsibleSection';
 
 const ROLE_ICON: Record<string, any> = {
   'Admin': Shield,
@@ -95,21 +96,20 @@ export default function UserManagement() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-blue-600">
-          <Shield className="w-4 h-4" />
-          <h3 className="text-xs font-bold uppercase tracking-wider">Quản lý tài khoản</h3>
-        </div>
+    <CollapsibleSection
+      icon={Shield}
+      title="Quản lý tài khoản"
+      defaultOpen
+      headerActions={(
         <button
           onClick={() => setIsAdding(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all shadow-lg shadow-blue-100"
+          className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 shrink-0"
         >
           <UserPlus className="w-3.5 h-3.5" />
           Thêm tài khoản
         </button>
-      </div>
-
+      )}
+    >
       <AnimatePresence>
         {isAdding && (
           <motion.div
@@ -261,6 +261,6 @@ export default function UserManagement() {
           <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
         </div>
       )}
-    </div>
+    </CollapsibleSection>
   );
 }

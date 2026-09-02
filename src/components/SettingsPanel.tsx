@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { subscribeToSettings, updateSettings, uploadLogoToServer, addStorageFolder, updateStorageFolder, deleteStorageFolder } from '../services/settingsService';
+import { subscribeToSettings, updateSettings, uploadLogoToServer, addStorageFolder, updateStorageFolder, deleteStorageFolder, closeStorageFolder, reopenStorageFolder } from '../services/settingsService';
 import { subscribeToDocumentTypes, addDocumentType, updateDocumentType, deleteDocumentType } from '../services/documentService';
 import { subscribeToStorageLocations, addStorageLocation, updateStorageLocation, deleteStorageLocation } from '../services/storageLocationService';
 import { subscribeToDepartments, addDepartment, renameDepartment, deleteDepartment } from '../services/departmentService';
@@ -33,17 +33,30 @@ import {
   Building2,
   ClipboardCheck,
   Clock,
-  Check
+  Check,
+  Sparkles,
+  KeyRound,
+  Lock,
+  Unlock
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 
 import UserManagement from './UserManagement';
 import FolderPickerModal from './FolderPickerModal';
+import CollapsibleSection from './CollapsibleSection';
 
-const CURRENT_USER = JSON.parse(localStorage.getItem('user') || '{}');
+// Read fresh on every call (like every sibling settings/list component does)
+// instead of caching once at module load — a module-level constant would
+// freeze at whatever was in localStorage when the bundle first evaluated,
+// which can be before login, and then silently show the wrong role's
+// tabs/fields for the rest of the session until a hard reload.
+function getCurrentUser(): any {
+  return JSON.parse(localStorage.getItem('user') || '{}');
+}
 
 export default function SettingsPanel() {
+  const CURRENT_USER = getCurrentUser();
   const isAdmin = CURRENT_USER.role === 'Admin';
   // Every non-Admin role now gets full rights over their own department —
   // this is a department-membership check, not a separate privilege tier.
@@ -61,9 +74,13 @@ export default function SettingsPanel() {
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editingFolderName, setEditingFolderName] = useState('');
   const [editingFolderLoc, setEditingFolderLoc] = useState('');
+  const [editingFolderAllowedDepts, setEditingFolderAllowedDepts] = useState<string[]>([]);
 
   // Which text field a folder-browser popup is currently picking a value for
-  const [folderPickerTarget, setFolderPickerTarget] = useState<'storageRoot' | 'scanFolder' | 'storagePath' | null>(null);
+  const [folderPickerTarget, setFolderPickerTarget] = useState<'storageRoot' | 'scanFolder' | 'storagePath' | 'digitizationFolder' | 'backupFolder' | null>(null);
+  const [digitizationApiKeyInput, setDigitizationApiKeyInput] = useState('');
+  const [savingDigitization, setSavingDigitization] = useState(false);
+  const [savingBackup, setSavingBackup] = useState(false);
 
   // Hierarchical storage locations: Kho (cấp 1) > Tủ (cấp 2) > Ngăn/Hộc (cấp 3)
   const [storageLocations, setStorageLocations] = useState<StorageLocationNode[]>([]);
@@ -83,7 +100,8 @@ export default function SettingsPanel() {
     storagePath: '',
     idSyntax: '',
     lastSequence: 0,
-    departmentId: isManager ? CURRENT_USER.departmentId : ''
+    departmentId: isManager ? CURRENT_USER.departmentId : '',
+    requiresNumber: true
   });
 
   // Departments (Admin only)
@@ -133,8 +151,15 @@ export default function SettingsPanel() {
   const handleSaveFolderEdit = async (id: string) => {
     if (!settings) return;
     if (!editingFolderName.trim() || !editingFolderLoc.trim()) { setEditingFolderId(null); return; }
+    const folder = (settings.storageFolders || []).find(f => f.id === id);
     try {
-      const updated = await updateStorageFolder(id, { name: editingFolderName.trim(), physicalLocation: editingFolderLoc.trim() });
+      const updated = await updateStorageFolder(id, {
+        name: editingFolderName.trim(),
+        physicalLocation: editingFolderLoc.trim(),
+        // Only a shared/company-wide folder has a department whitelist —
+        // leave a department-owned folder's own access untouched.
+        ...(folder && !folder.departmentId ? { allowedDepartmentIds: editingFolderAllowedDepts } : {})
+      });
       setSettings({
         ...settings,
         storageFolders: (settings.storageFolders || []).map(f => f.id === id ? updated : f)
@@ -143,6 +168,27 @@ export default function SettingsPanel() {
       alert(error?.message || 'Lỗi khi cập nhật thư mục lưu trữ.');
     } finally {
       setEditingFolderId(null);
+    }
+  };
+
+  const handleCloseFolder = async (id: string) => {
+    if (!settings) return;
+    if (!confirm('Đóng hồ sơ này? Sau khi đóng sẽ không thể gắn/gỡ văn bản hay sửa thông tin thư mục nữa, trừ khi mở lại.')) return;
+    try {
+      const updated = await closeStorageFolder(id);
+      setSettings({ ...settings, storageFolders: (settings.storageFolders || []).map(f => f.id === id ? updated : f) });
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi đóng hồ sơ.');
+    }
+  };
+
+  const handleReopenFolder = async (id: string) => {
+    if (!settings) return;
+    try {
+      const updated = await reopenStorageFolder(id);
+      setSettings({ ...settings, storageFolders: (settings.storageFolders || []).map(f => f.id === id ? updated : f) });
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi mở lại hồ sơ.');
     }
   };
 
@@ -264,6 +310,43 @@ export default function SettingsPanel() {
     }
   };
 
+  // Saved through its own dedicated endpoint, not the general settings blob —
+  // the API key must never round-trip through the client, so it's only sent
+  // when the admin actually typed a new one into digitizationApiKeyInput.
+  const handleSaveDigitization = async () => {
+    if (!settings) return;
+    setSavingDigitization(true);
+    try {
+      await apiService.updateDigitizationSettings({
+        enabled: !!settings.digitizationEnabled,
+        folder: settings.digitizationFolder || '',
+        defaultTypeId: settings.digitizationDefaultTypeId || '',
+        model: settings.geminiModel || '',
+        ...(digitizationApiKeyInput ? { apiKey: digitizationApiKeyInput } : {})
+      });
+      setDigitizationApiKeyInput('');
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi lưu cấu hình số hóa.');
+    } finally {
+      setSavingDigitization(false);
+    }
+  };
+
+  const handleSaveBackup = async () => {
+    if (!settings) return;
+    setSavingBackup(true);
+    try {
+      await apiService.updateBackupSettings({
+        enabled: !!settings.backupEnabled,
+        folder: settings.backupFolder || ''
+      });
+    } catch (error: any) {
+      alert(error?.message || 'Lỗi khi lưu cấu hình sao lưu.');
+    } finally {
+      setSavingBackup(false);
+    }
+  };
+
   const handleSaveSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!settings) return;
@@ -319,7 +402,7 @@ export default function SettingsPanel() {
     setLoading(true);
     try {
       await addDocumentType({ ...newType, departmentId: newType.departmentId || null });
-      setNewType({ id: '', label: '', prefix: '', defaultFolder: '', storagePath: '', idSyntax: '', lastSequence: 0, departmentId: isManager ? CURRENT_USER.departmentId : '' });
+      setNewType({ id: '', label: '', prefix: '', defaultFolder: '', storagePath: '', idSyntax: '', lastSequence: 0, departmentId: isManager ? CURRENT_USER.departmentId : '', requiresNumber: true });
       setIsAddingType(false);
     } catch (error: any) {
       console.error('Error adding type:', error);
@@ -429,12 +512,7 @@ export default function SettingsPanel() {
             <div className="space-y-12">
               {/* Branding — global, so only Admin manages it */}
               {isAdmin && (
-          <section className="space-y-6">
-            <div className="flex items-center gap-2 text-blue-600">
-              <ImageIcon className="w-4 h-4" />
-              <h3 className="text-xs font-bold uppercase tracking-wider">Nhận diện thương hiệu</h3>
-            </div>
-            
+          <CollapsibleSection icon={ImageIcon} title="Nhận diện thương hiệu" defaultOpen>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               <div className="space-y-6">
                 <div>
@@ -485,15 +563,10 @@ export default function SettingsPanel() {
                 </div>
               </div>
             </div>
-          </section>
+          </CollapsibleSection>
               )}
 
-          <section className="space-y-6">
-            <div className="flex items-center gap-2 text-blue-600">
-              <HardDrive className="w-4 h-4" />
-              <h3 className="text-xs font-bold uppercase tracking-wider">Cấu hình lưu trữ & Vị trí</h3>
-            </div>
-
+          <CollapsibleSection icon={HardDrive} title="Cấu hình lưu trữ & Vị trí">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               {/* Root path / folder structure / scan folder are org-wide — Admin only */}
               {isAdmin && (
@@ -625,6 +698,163 @@ export default function SettingsPanel() {
                       </p>
                     </div>
                   )}
+                </div>
+
+                <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-4">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className={cn("w-4 h-4", settings.digitizationEnabled ? "text-emerald-600" : "text-slate-400")} />
+                      <div>
+                        <p className="text-xs font-bold text-slate-800">Số hóa dữ liệu bằng AI</p>
+                        <p className="text-[9px] text-slate-400 mt-0.5">Đọc file trong thư mục chỉ định bằng Gemini, tự nhận diện loại văn bản (tạo mới nếu chưa có), đổi tên file và lưu vào đúng loại — không cần văn bản đã tồn tại từ trước.</p>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!!settings.digitizationEnabled}
+                      onChange={(e) => setSettings({ ...settings, digitizationEnabled: e.target.checked })}
+                      className="w-5 h-5 accent-blue-600 shrink-0 ml-4"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1 ml-1">Thư mục quét</label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={settings.digitizationFolder || ''}
+                          onChange={(e) => setSettings({ ...settings, digitizationFolder: e.target.value })}
+                          placeholder="Ví dụ: C:/SoHoa"
+                          className="flex-1 min-w-0 bg-white border border-slate-200 py-2 px-3 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/10"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setFolderPickerTarget('digitizationFolder')}
+                          title="Duyệt thư mục"
+                          className="shrink-0 px-3 bg-slate-900 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-slate-800 transition-all"
+                        >
+                          <FolderSearch className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1 ml-1">Model Gemini</label>
+                      <input
+                        type="text"
+                        value={settings.geminiModel || ''}
+                        onChange={(e) => setSettings({ ...settings, geminiModel: e.target.value })}
+                        placeholder="gemini-2.5-flash"
+                        className="w-full bg-white border border-slate-200 py-2 px-3 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/10"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1 ml-1">Loại văn bản/hồ sơ áp dụng</label>
+                    <select
+                      value={settings.digitizationDefaultTypeId || ''}
+                      onChange={(e) => setSettings({ ...settings, digitizationDefaultTypeId: e.target.value })}
+                      className="w-full bg-white border border-slate-200 py-2 px-3 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/10"
+                    >
+                      <option value="">Để AI tự nhận diện loại</option>
+                      {docTypes.map((type) => (
+                        <option key={type.id} value={type.id}>{type.label}</option>
+                      ))}
+                    </select>
+                    <p className="text-[9px] text-slate-400 mt-1 ml-1">Nếu chọn, mọi file trong thư mục quét này sẽ được lưu vào đúng loại văn bản/hồ sơ này (dùng chung số thứ tự với các văn bản tạo tay) — không để AI tự đoán và tạo loại mới.</p>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1 ml-1">API Key Gemini</label>
+                    <div className="relative">
+                      <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                      <input
+                        type="password"
+                        value={digitizationApiKeyInput}
+                        onChange={(e) => setDigitizationApiKeyInput(e.target.value)}
+                        placeholder={settings.geminiApiKeyConfigured ? 'Đã cấu hình — nhập để đổi key mới' : 'Dán API key Gemini vào đây...'}
+                        className="w-full bg-white border border-slate-200 py-2 pl-9 pr-3 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/10"
+                      />
+                    </div>
+                    <p className="text-[9px] text-slate-400 mt-1 ml-1">
+                      {settings.geminiApiKeyConfigured ? '✓ Đã cấu hình API key. Chỉ nhập lại nếu muốn thay đổi.' : 'Lấy API key miễn phí tại aistudio.google.com/apikey'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveDigitization}
+                    disabled={savingDigitization}
+                    className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {savingDigitization ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    Lưu cấu hình số hóa
+                  </button>
+                </div>
+              </div>
+              )}
+
+              {isAdmin && (
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 text-blue-600">
+                  <HardDrive className="w-4 h-4" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider">Sao lưu dữ liệu</h3>
+                </div>
+                <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-4">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div className="flex items-center gap-2">
+                      <HardDrive className={cn("w-4 h-4", settings.backupEnabled ? "text-emerald-600" : "text-slate-400")} />
+                      <div>
+                        <p className="text-xs font-bold text-slate-800">Tự động sao lưu định kỳ</p>
+                        <p className="text-[9px] text-slate-400 mt-0.5">
+                          Dữ liệu (database + file scan) hiện nằm trên ổ cứng local, không còn tự động đồng bộ như khi để trên Google Drive. Bật mục này để hệ thống tự sao chép định kỳ (mỗi 6 giờ) sang một thư mục OneDrive/Google Drive để có bản sao dự phòng ngoài máy.
+                        </p>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!!settings.backupEnabled}
+                      onChange={(e) => setSettings({ ...settings, backupEnabled: e.target.checked })}
+                      className="w-5 h-5 accent-blue-600 shrink-0 ml-4"
+                    />
+                  </label>
+
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1 ml-1">Thư mục sao lưu</label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={settings.backupFolder || ''}
+                        onChange={(e) => setSettings({ ...settings, backupFolder: e.target.value })}
+                        placeholder={'Ví dụ: C:/Users/TrungNhan/OneDrive - IIG Viet Nam/RMS-Backup'}
+                        className="flex-1 min-w-0 bg-white border border-slate-200 py-2 px-3 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/10"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setFolderPickerTarget('backupFolder')}
+                        title="Duyệt thư mục"
+                        className="shrink-0 px-3 bg-slate-900 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-slate-800 transition-all"
+                      >
+                        <FolderSearch className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-[9px] text-slate-400 mt-1 ml-1">
+                      {settings.lastBackupAt
+                        ? `Lần sao lưu gần nhất: ${new Date(settings.lastBackupAt).toLocaleString('vi-VN')}`
+                        : 'Chưa có lần sao lưu nào.'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveBackup}
+                    disabled={savingBackup}
+                    className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {savingBackup ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    Lưu cấu hình sao lưu
+                  </button>
                 </div>
               </div>
               )}
@@ -780,19 +1010,68 @@ export default function SettingsPanel() {
                               onKeyDown={(e) => { if (e.key === 'Enter') handleSaveFolderEdit(folder.id); if (e.key === 'Escape') setEditingFolderId(null); }}
                               className="w-full bg-slate-50 border border-blue-200 rounded-lg px-2 py-1 text-[10px] font-medium outline-none focus:ring-2 focus:ring-blue-500/20"
                             />
+                            {!folder.departmentId && (
+                              <div className="pt-1">
+                                <p className="text-[9px] uppercase font-bold text-slate-400 mb-1">Phòng ban được xem/dùng</p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {departments.map(d => {
+                                    const checked = editingFolderAllowedDepts.includes(d.id);
+                                    return (
+                                      <label key={d.id} className={cn(
+                                        "flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer border",
+                                        checked ? "bg-blue-50 border-blue-200 text-blue-700" : "bg-slate-50 border-slate-200 text-slate-400"
+                                      )}>
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={(e) => setEditingFolderAllowedDepts(
+                                            e.target.checked
+                                              ? [...editingFolderAllowedDepts, d.id]
+                                              : editingFolderAllowedDepts.filter(id => id !== d.id)
+                                          )}
+                                          className="w-3 h-3 accent-blue-600"
+                                        />
+                                        {d.name}
+                                      </label>
+                                    );
+                                  })}
+                                  {departments.length === 0 && (
+                                    <p className="text-[9px] text-slate-400 italic">Chưa có phòng ban nào.</p>
+                                  )}
+                                </div>
+                                <p className="text-[9px] text-slate-400 mt-1">Không chọn phòng ban nào = chỉ Admin xem được.</p>
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
                               <p className="text-xs font-bold text-slate-800 truncate">{folder.name}</p>
+                              {folder.code && (
+                                <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-md shrink-0 text-blue-700 bg-blue-50">
+                                  {folder.code}
+                                </span>
+                              )}
                               <span className={cn(
                                 "text-[9px] font-bold px-1.5 py-0.5 rounded-md shrink-0",
                                 folder.departmentId ? "text-emerald-700 bg-emerald-50" : "text-slate-500 bg-slate-100"
                               )}>
                                 {folder.departmentId ? (departments.find(d => d.id === folder.departmentId)?.name || folder.departmentId) : 'Chung công ty'}
                               </span>
+                              {folder.closedAt && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md shrink-0 text-amber-700 bg-amber-50 flex items-center gap-1">
+                                  <Lock className="w-2.5 h-2.5" /> Đã đóng
+                                </span>
+                              )}
                             </div>
                             <p className="text-[10px] font-medium text-slate-500">Vị trí vật lý: <span className="text-blue-600 font-bold">{folder.physicalLocation}</span></p>
+                            {!folder.departmentId && (
+                              <p className="text-[9px] text-slate-400 mt-0.5">
+                                {(folder.allowedDepartmentIds?.length ?? 0) > 0
+                                  ? `Phòng ban được xem: ${folder.allowedDepartmentIds!.map(id => departments.find(d => d.id === id)?.name || id).join(', ')}`
+                                  : 'Chỉ Admin xem được'}
+                              </p>
+                            )}
                           </div>
                         )}
                       </div>
@@ -818,22 +1097,43 @@ export default function SettingsPanel() {
                           </div>
                         ) : (
                           <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => { setEditingFolderId(folder.id); setEditingFolderName(folder.name); setEditingFolderLoc(folder.physicalLocation); }}
-                              className="p-1.5 text-slate-300 hover:text-blue-500 hover:bg-blue-50 rounded-lg transition-colors"
-                              title="Sửa"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveFolder(folder.id)}
-                              className="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                              title="Xóa thư mục"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {folder.closedAt ? (
+                              <button
+                                type="button"
+                                onClick={() => handleReopenFolder(folder.id)}
+                                className="p-1.5 text-slate-300 hover:text-amber-500 hover:bg-amber-50 rounded-lg transition-colors"
+                                title="Mở lại hồ sơ"
+                              >
+                                <Unlock className="w-4 h-4" />
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => { setEditingFolderId(folder.id); setEditingFolderName(folder.name); setEditingFolderLoc(folder.physicalLocation); setEditingFolderAllowedDepts(folder.allowedDepartmentIds || []); }}
+                                  className="p-1.5 text-slate-300 hover:text-blue-500 hover:bg-blue-50 rounded-lg transition-colors"
+                                  title="Sửa"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCloseFolder(folder.id)}
+                                  className="p-1.5 text-slate-300 hover:text-amber-500 hover:bg-amber-50 rounded-lg transition-colors"
+                                  title="Đóng hồ sơ"
+                                >
+                                  <Lock className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveFolder(folder.id)}
+                                  className="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                  title="Xóa thư mục"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         )
                       )}
@@ -847,16 +1147,11 @@ export default function SettingsPanel() {
               </div>
             </div>
             )}
-          </section>
+          </CollapsibleSection>
 
           {/* ID Syntax Section — global numbering default & edit-window policy: Admin only */}
           {isAdmin && (
-          <section className="space-y-6">
-            <div className="flex items-center gap-2 text-blue-600">
-              <Hash className="w-4 h-4" />
-              <h3 className="text-xs font-bold uppercase tracking-wider">Cấu trúc mã số hệ thống</h3>
-            </div>
-            
+          <CollapsibleSection icon={Hash} title="Cấu trúc mã số hệ thống">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               <div className="space-y-6">
                 <form onSubmit={handleSaveSettings} className="space-y-4">
@@ -882,6 +1177,20 @@ export default function SettingsPanel() {
                       />
                       <p className="text-[10px] text-slate-400 font-medium leading-relaxed italic">Số này sẽ tự động tăng khi có văn bản mới.</p>
                     </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-slate-100">
+                    <label className="block text-[11px] uppercase font-bold text-slate-400 mb-1.5 ml-1">Cú pháp mã hồ sơ công việc</label>
+                    <input
+                      type="text"
+                      value={settings.folderIdSyntax || ''}
+                      onChange={(e) => setSettings({ ...settings, folderIdSyntax: e.target.value })}
+                      className="w-full bg-slate-50 border-none py-3 px-4 rounded-2xl text-sm font-mono font-bold focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                      placeholder="HS/{SEQ}/{YYYY}"
+                    />
+                    <p className="text-[10px] text-slate-400 font-medium leading-relaxed italic mt-1.5 ml-1">
+                      Mã hồ sơ được cấp tự động khi tạo hồ sơ mới — số thứ tự tính riêng cho từng phòng ban (và riêng cho hồ sơ chung công ty), giống cách cấp số văn bản.
+                    </p>
                   </div>
 
                   <div className="pt-4 border-t border-slate-100">
@@ -945,7 +1254,7 @@ export default function SettingsPanel() {
                 </div>
               </div>
             </div>
-          </section>
+          </CollapsibleSection>
           )}
           </div>
           )}
@@ -953,23 +1262,20 @@ export default function SettingsPanel() {
           {activeTab === 'doctypes' && (
             <div className="space-y-12">
               {/* Document Types Section */}
-              <section className="space-y-6">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-blue-600">
-                <Tag className="w-4 h-4" />
-                <h3 className="text-xs font-bold uppercase tracking-wider">Danh mục loại văn bản</h3>
-              </div>
-              {(isAdmin || isManager) && (
-                <button
-                  onClick={() => setIsAddingType(true)}
-                  className="flex items-center gap-2 px-4 py-2 bg-blue-50 text-blue-600 rounded-xl text-[10px] font-bold uppercase hover:bg-blue-100 transition-all"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Thêm loại mới
-                </button>
-              )}
-            </div>
-
+              <CollapsibleSection
+                icon={Tag}
+                title="Danh mục loại văn bản"
+                defaultOpen
+                headerActions={(isAdmin || isManager) && (
+                  <button
+                    onClick={() => setIsAddingType(true)}
+                    className="flex items-center gap-2 px-4 py-2 bg-blue-50 text-blue-600 rounded-xl text-[10px] font-bold uppercase hover:bg-blue-100 transition-all shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Thêm loại mới
+                  </button>
+                )}
+              >
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <AnimatePresence>
                 {(isAddingType || editingType) && (
@@ -1168,9 +1474,25 @@ export default function SettingsPanel() {
                           className="w-full bg-white border-none py-2 px-3 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-blue-500/10"
                         />
                       </div>
+                      <div className="col-span-full">
+                        <label className="flex items-center gap-2.5 p-3 bg-blue-50/30 rounded-xl border border-blue-100/50 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={(isAddingType ? newType.requiresNumber : editingType?.requiresNumber) !== false}
+                            onChange={(e) => isAddingType
+                              ? setNewType({ ...newType, requiresNumber: e.target.checked })
+                              : setEditingType({ ...editingType!, requiresNumber: e.target.checked })}
+                            className="w-4 h-4 accent-blue-600"
+                          />
+                          <div>
+                            <span className="text-xs font-bold text-slate-700">Yêu cầu số hiệu chính thức</span>
+                            <p className="text-[9px] text-slate-400 mt-0.5">Tắt cho tài liệu không có số hiệu chính thức (tài liệu tham khảo, biểu mẫu, hợp đồng đính kèm...) — hệ thống vẫn tự sinh mã nội bộ để dán nhãn/QR, nhưng không phải số văn bản chính thức. Loại này sẽ nằm trong mục "Tài liệu khác".</p>
+                          </div>
+                        </label>
+                      </div>
                     </div>
                     <div className="flex gap-2 pt-2">
-                      <button 
+                      <button
                         onClick={isAddingType ? handleAddType : handleUpdateType}
                         className="flex-1 bg-blue-600 text-white py-2 rounded-xl text-[10px] font-bold uppercase hover:bg-blue-700 transition-all"
                       >
@@ -1204,6 +1526,9 @@ export default function SettingsPanel() {
                         )}>
                           {type.departmentId ? (departments.find(d => d.id === type.departmentId)?.name || type.departmentId) : 'Chung công ty'}
                         </span>
+                        {type.requiresNumber === false && (
+                          <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md">Không cần số hiệu</span>
+                        )}
                         <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md">Prefix: {type.prefix}</span>
                         <span className="text-[10px] font-bold text-green-600 bg-green-50 px-2 py-0.5 rounded-md">Seq: {type.lastSequence}</span>
                         {type.idSyntax && (
@@ -1249,15 +1574,10 @@ export default function SettingsPanel() {
                 );
               })}
             </div>
-          </section>
+          </CollapsibleSection>
 
           {/* Preview Section */}
-          <section className="space-y-6">
-            <div className="flex items-center gap-2 text-blue-600">
-              <RefreshCw className="w-4 h-4" />
-              <h3 className="text-xs font-bold uppercase tracking-wider">Xem trước mã số thực tế</h3>
-            </div>
-            
+          <CollapsibleSection icon={RefreshCw} title="Xem trước mã số thực tế">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {docTypes.map((type) => (
                 <div key={type.id} className="p-5 bg-slate-50 rounded-2xl border border-slate-100 flex flex-col gap-3">
@@ -1279,16 +1599,12 @@ export default function SettingsPanel() {
                 <p className="text-xs text-slate-400 italic col-span-full">Chưa có loại văn bản nào được định nghĩa.</p>
               )}
             </div>
-          </section>
+          </CollapsibleSection>
           </div>
           )}
 
           {activeTab === 'departments' && isAdmin && (
-            <div className="space-y-6">
-              <div className="flex items-center gap-2 text-blue-600">
-                <Building2 className="w-4 h-4" />
-                <h3 className="text-xs font-bold uppercase tracking-wider">Phòng ban</h3>
-              </div>
+            <CollapsibleSection icon={Building2} title="Phòng ban" defaultOpen>
               <p className="text-[11px] text-slate-500 leading-relaxed max-w-2xl">
                 Mỗi phòng ban có tài liệu, loại văn bản (cấu trúc mã số) và vị trí lưu trữ vật lý riêng, do các nhân viên thuộc phòng ban đó tự quản lý. Gán tài khoản vào phòng ban ở tab <b>Quản lý tài khoản</b>.
               </p>
@@ -1310,7 +1626,7 @@ export default function SettingsPanel() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {departments.map(d => (
                   <div key={d.id} className="p-5 bg-white rounded-3xl border border-slate-100 flex items-center justify-between group hover:shadow-xl hover:shadow-slate-100 transition-all">
                     <div className="flex items-center gap-3 flex-1 min-w-0">
@@ -1327,7 +1643,7 @@ export default function SettingsPanel() {
                           className="flex-1 min-w-0 bg-slate-50 border border-blue-200 rounded-lg px-2 py-1.5 text-sm font-bold outline-none focus:ring-2 focus:ring-blue-500/20"
                         />
                       ) : (
-                        <h4 className="text-sm font-bold text-slate-900 truncate">{d.name}</h4>
+                        <h4 className="text-sm font-bold text-slate-900 truncate" title={d.name}>{d.name}</h4>
                       )}
                     </div>
                     {editingDeptId !== d.id && (
@@ -1354,15 +1670,11 @@ export default function SettingsPanel() {
                   <p className="text-xs text-slate-400 italic col-span-full">Chưa có phòng ban nào được định nghĩa.</p>
                 )}
               </div>
-            </div>
+            </CollapsibleSection>
           )}
 
           {activeTab === 'approvals' && isAdmin && (
-            <div className="space-y-6">
-              <div className="flex items-center gap-2 text-blue-600">
-                <ClipboardCheck className="w-4 h-4" />
-                <h3 className="text-xs font-bold uppercase tracking-wider">Yêu cầu phê duyệt chỉnh sửa</h3>
-              </div>
+            <CollapsibleSection icon={ClipboardCheck} title="Yêu cầu phê duyệt chỉnh sửa" defaultOpen>
               <p className="text-[11px] text-slate-500 leading-relaxed max-w-2xl">
                 Khi văn bản lấy số từ kho chung công ty hết giờ chỉnh sửa (hoặc đã có bản scan), nhân viên có thể gửi yêu cầu tại đây để được mở lại quyền sửa trong một khoảng thời gian nữa.
               </p>
@@ -1412,7 +1724,7 @@ export default function SettingsPanel() {
                   <p className="text-xs text-slate-400 italic">Chưa có yêu cầu chỉnh sửa nào.</p>
                 )}
               </div>
-            </div>
+            </CollapsibleSection>
           )}
 
           {activeTab === 'users' && isAdmin && (
@@ -1428,11 +1740,15 @@ export default function SettingsPanel() {
           title={
             folderPickerTarget === 'storageRoot' ? 'Chọn đường dẫn gốc lưu trữ' :
             folderPickerTarget === 'scanFolder' ? 'Chọn thư mục quét' :
+            folderPickerTarget === 'digitizationFolder' ? 'Chọn thư mục số hóa' :
+            folderPickerTarget === 'backupFolder' ? 'Chọn thư mục sao lưu' :
             'Chọn thư mục lưu trữ số'
           }
           initialPath={
             folderPickerTarget === 'storageRoot' ? settings.storageRoot :
             folderPickerTarget === 'scanFolder' ? settings.scanFolder :
+            folderPickerTarget === 'digitizationFolder' ? settings.digitizationFolder :
+            folderPickerTarget === 'backupFolder' ? settings.backupFolder :
             (isAddingType ? newType.storagePath : editingType?.storagePath)
           }
           onClose={() => setFolderPickerTarget(null)}
@@ -1441,6 +1757,10 @@ export default function SettingsPanel() {
               setSettings({ ...settings, storageRoot: picked });
             } else if (folderPickerTarget === 'scanFolder') {
               setSettings({ ...settings, scanFolder: picked });
+            } else if (folderPickerTarget === 'digitizationFolder') {
+              setSettings({ ...settings, digitizationFolder: picked });
+            } else if (folderPickerTarget === 'backupFolder') {
+              setSettings({ ...settings, backupFolder: picked });
             } else if (folderPickerTarget === 'storagePath') {
               if (isAddingType) {
                 setNewType({ ...newType, storagePath: picked });
@@ -1478,10 +1798,11 @@ function getNodeDepartmentIdClient(node: StorageLocationNode, allNodes: StorageL
 }
 
 function canManageLocationNodeClient(node: StorageLocationNode, allNodes: StorageLocationNode[]): boolean {
-  if (CURRENT_USER.role === 'Admin') return true;
+  const currentUser = getCurrentUser();
+  if (currentUser.role === 'Admin') return true;
   const deptId = getNodeDepartmentIdClient(node, allNodes);
   if (!deptId) return false; // shared/company-wide locations are admin-only
-  return CURRENT_USER.departmentId === deptId;
+  return currentUser.departmentId === deptId;
 }
 
 interface LocationTreeNodeProps {
@@ -1553,7 +1874,7 @@ function LocationTreeNode({ node, allNodes, depth, onAddChild, onRename, onDelet
                   <span className="text-[9px] font-bold text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-md shrink-0">{children.length}</span>
                 )}
                 {depth === 0 && (
-                  CURRENT_USER.role === 'Admin' ? (
+                  getCurrentUser().role === 'Admin' ? (
                     <select
                       value={node.departmentId || ''}
                       onChange={(e) => onReassignDepartment(node.id, e.target.value)}

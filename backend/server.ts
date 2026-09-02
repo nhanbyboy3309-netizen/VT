@@ -1,3 +1,12 @@
+// STORAGE_PATH/DB_PATH are loaded from .env via `node --env-file` (see the
+// "dev" script in package.json) rather than the dotenv package — ESM
+// hoists all static imports to evaluate before any interleaved code in
+// this file, so a `dotenv.config()` call here would run too late to affect
+// db.ts's module-level path resolution. --env-file is guaranteed by the
+// runtime to apply before any module code executes. This is what lets
+// runtime data (storage/, database/) live on local disk even though the
+// source tree is on a cloud-synced drive — Google Drive's virtual
+// filesystem isn't reliable for a live server's rapid, programmatic writes.
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -7,6 +16,8 @@ import os from 'os';
 import { AuthService, DocumentService, SettingsService, DocumentTypeService, StorageLocationService, DashboardService, DepartmentService, EditRequestService } from './services.js';
 import * as authz from './authz.js';
 import { startAutoScanLoop, listPendingScanFiles } from './autoScan.js';
+import { startDigitizationLoop } from './digitize.js';
+import { startBackupLoop } from './backup.js';
 import jwt from 'jsonwebtoken';
 import { createServer as createViteServer } from 'vite';
 
@@ -42,7 +53,7 @@ async function startServer() {
 
   app.use(cors());
   app.use(express.json());
-  app.use('/storage', express.static(path.join(process.cwd(), 'storage')));
+  app.use('/storage', express.static(process.env.STORAGE_PATH || path.join(process.cwd(), 'storage')));
 
   // Middleware to verify JWT
   const authenticate = (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
@@ -135,8 +146,13 @@ async function startServer() {
           return res.status(404).json({ message: 'Folder not found' });
         }
 
-        // Find documents in this folder
-        const folderDocs = docs.filter((d: any) => d.digitalLocation === folderId || d.physicalLocation === folder.physicalLocation);
+        // Find documents in this folder. digitalLocation can list several
+        // folder ids at once (a document may be filed under more than one
+        // dossier), but legacy records may still have it as a plain string.
+        const folderDocs = docs.filter((d: any) => {
+          const locs = Array.isArray(d.digitalLocation) ? d.digitalLocation : (d.digitalLocation ? [d.digitalLocation] : []);
+          return locs.includes(folderId) || d.physicalLocation === folder.physicalLocation;
+        });
 
         return res.json({
           type: 'folder',
@@ -198,6 +214,26 @@ async function startServer() {
             status: d.status
           }))
         });
+      } else if (qrType === 'document') {
+        const docId = Number(qrId);
+        const doc = docs.find((d: any) => d.id === docId);
+        if (!doc) {
+          return res.status(404).json({ message: 'Văn bản không tồn tại hoặc bạn không có quyền xem' });
+        }
+
+        return res.json({
+          type: 'document',
+          id: doc.id,
+          number: doc.number,
+          name: doc.title,
+          documents: [{
+            id: doc.id,
+            number: doc.number,
+            title: doc.title,
+            dateIssued: doc.dateIssued,
+            status: doc.status
+          }]
+        });
       }
 
       res.status(400).json({ message: 'Invalid qrType' });
@@ -242,12 +278,32 @@ async function startServer() {
     }
   });
 
+  // Who a document can be assigned to — scoped to the caller's own
+  // department, unlike GET /api/users which is Admin-only.
+  app.get('/api/users/assignable', authenticate, async (req: AuthenticatedRequest, res) => {
+    try {
+      const users = await AuthService.listAssignableUsers(req.user);
+      res.json(users);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
   app.get('/api/documents', authenticate, async (req: AuthenticatedRequest, res) => {
     try {
       const docs = await DocumentService.listDocuments(req.query, req.user);
       res.json(docs);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get('/api/documents/check-number', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const match = await DocumentService.checkDuplicateNumber(String(req.query.number || ''), req.query.excludeId);
+      res.json(match);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
     }
   });
 
@@ -312,6 +368,96 @@ async function startServer() {
   app.patch('/api/documents/:id/destroy', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
     try {
       await DocumentService.markPhysicalDestroyed(req.params.id, req.user);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.post('/api/destruction-records', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const id = await DocumentService.createDestructionRecord(req.body, req.user);
+      res.json({ id });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.get('/api/destruction-records', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const records = await DocumentService.listDestructionRecords(req.user);
+      res.json(records);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.post('/api/documents/:id/handovers', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const entry = await DocumentService.addHandover(req.params.id, req.body, req.user);
+      res.json(entry);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.patch('/api/documents/:id/handovers/:handoverId/receive', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const entry = await DocumentService.markHandoverReceived(req.params.id, req.params.handoverId, req.body, req.user);
+      res.json(entry);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.patch('/api/documents/:id/verify-ai', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      await DocumentService.verifyAI(req.params.id, req.user);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.post('/api/documents/:id/lock', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      res.json(await DocumentService.acquireLock(req.params.id, req.user));
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.post('/api/documents/:id/unlock', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      await DocumentService.releaseLock(req.params.id, req.user);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.get('/api/workflow-log', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      res.json(await DocumentService.getWorkflowLog(req.user, req.query.limit ? Number(req.query.limit) : undefined));
+    } catch (err: any) {
+      res.status(403).json({ message: err.message });
+    }
+  });
+
+  // Content resolution for an incoming document — separate from `status`,
+  // which only reflects whether the stamped hard copy has been filed.
+  app.patch('/api/documents/:id/resolve', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      await DocumentService.resolveContent(req.params.id, !!req.body.resolved, req.user);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.patch('/api/documents/:id/assign', authenticate, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      await DocumentService.assignDocument(req.params.id, req.body, req.user);
       res.json({ success: true });
     } catch (err: any) {
       res.status(400).json({ message: err.message });
@@ -447,8 +593,43 @@ async function startServer() {
       if (!existing || !authz.canManageStorageFolder(req.user, existing)) {
         return res.status(403).json({ message: 'Bạn không có quyền sửa thư mục lưu trữ này' });
       }
+      if (existing.closedAt) {
+        return res.status(400).json({ message: 'Hồ sơ đã đóng — mở lại trước khi sửa thông tin.' });
+      }
       if (!authz.isAdmin(req.user)) delete req.body.departmentId;
       const updated = await SettingsService.updateStorageFolder(req.params.id, req.body);
+      res.json(updated);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  // ISO 15489 "đóng/mở hồ sơ" — closedBy is always server-set from the
+  // authenticated user, never trusted from the client body (same convention
+  // as physicalDestroyedBy elsewhere).
+  app.post('/api/settings/storage-folders/:id/close', authenticate, authorizeManagerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const existing = await SettingsService.getStorageFolder(req.params.id);
+      if (!existing || !authz.canManageStorageFolder(req.user, existing)) {
+        return res.status(403).json({ message: 'Bạn không có quyền đóng hồ sơ này' });
+      }
+      const updated = await SettingsService.updateStorageFolder(req.params.id, {
+        closedAt: new Date().toISOString(),
+        closedBy: req.user.id
+      });
+      res.json(updated);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.post('/api/settings/storage-folders/:id/reopen', authenticate, authorizeManagerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const existing = await SettingsService.getStorageFolder(req.params.id);
+      if (!existing || !authz.canManageStorageFolder(req.user, existing)) {
+        return res.status(403).json({ message: 'Bạn không có quyền mở lại hồ sơ này' });
+      }
+      const updated = await SettingsService.updateStorageFolder(req.params.id, { closedAt: null, closedBy: null });
       res.json(updated);
     } catch (err: any) {
       res.status(400).json({ message: err.message });
@@ -460,6 +641,9 @@ async function startServer() {
       const existing = await SettingsService.getStorageFolder(req.params.id);
       if (!existing || !authz.canManageStorageFolder(req.user, existing)) {
         return res.status(403).json({ message: 'Bạn không có quyền xóa thư mục lưu trữ này' });
+      }
+      if (existing.closedAt) {
+        return res.status(400).json({ message: 'Hồ sơ đã đóng — mở lại trước khi xóa.' });
       }
       await SettingsService.deleteStorageFolder(req.params.id);
       res.json({ success: true });
@@ -612,12 +796,45 @@ async function startServer() {
   app.get('/api/settings', authenticate, async (req: AuthenticatedRequest, res) => {
     try {
       const settings: any = await SettingsService.getSettings();
-      res.json({
-        ...settings,
+      const { geminiApiKey, folderSequences, ...rest } = settings;
+      const response: any = {
+        ...rest,
         storageFolders: (settings.storageFolders || []).filter((f: any) => authz.canViewStorageFolder(req.user, f))
-      });
+      };
+      // AI digitization config is Admin-only business — never send the raw
+      // key, and don't even send the rest of the section to a Nhân viên.
+      if (authz.isAdmin(req.user)) {
+        response.geminiApiKeyConfigured = !!geminiApiKey;
+      } else {
+        delete response.digitizationEnabled;
+        delete response.digitizationFolder;
+        delete response.digitizationDefaultTypeId;
+        delete response.geminiModel;
+        delete response.backupEnabled;
+        delete response.backupFolder;
+        delete response.lastBackupAt;
+      }
+      res.json(response);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.patch('/api/settings/digitization', authenticate, authorizeAdmin, async (req, res) => {
+    try {
+      await SettingsService.updateDigitizationSettings(req.body);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.patch('/api/settings/backup', authenticate, authorizeAdmin, async (req, res) => {
+    try {
+      await SettingsService.updateBackupSettings(req.body);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
     }
   });
 
@@ -685,12 +902,27 @@ async function startServer() {
     });
   }
 
-  const PORT = 3002;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-  });
+  const PORT = Number(process.env.PORT) || 3002;
+  // Optional sub-path deployment (e.g. "/RMS" behind a reverse proxy so the
+  // app is reachable as http://server/RMS instead of http://server:3002) —
+  // see VITE_BASE_PATH in .env.example. When unset, listen exactly as before.
+  const BASE_PATH = process.env.VITE_BASE_PATH || '';
+  if (BASE_PATH) {
+    const rootApp = express();
+    rootApp.use(BASE_PATH, app);
+    rootApp.listen(PORT, '0.0.0.0', () => {
+      console.log(`Server running on http://localhost:${PORT}${BASE_PATH}`);
+    });
+  } else {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Server running on http://localhost:${PORT}`);
+    });
+  }
 
   startAutoScanLoop();
+  startDigitizationLoop();
+  startBackupLoop();
+  SettingsService.backfillFolderCodes().catch(err => console.error('Backfill mã hồ sơ error:', err));
 }
 
 startServer();

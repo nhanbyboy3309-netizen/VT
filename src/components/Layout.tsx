@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { subscribeToSettings } from '../services/settingsService';
-import { SystemSettings } from '../types';
+import { subscribeToDocumentTypes } from '../services/documentService';
+import { SystemSettings, DocumentTypeConfig } from '../types';
 import { 
   FileText, 
   Settings as SettingsIcon, 
   Plus, 
   Search,
   LayoutDashboard,
-  Bell,
   ChevronRight,
   Database,
   ArrowUpRight,
@@ -15,7 +15,10 @@ import {
   LogOut,
   User as UserIcon,
   QrCode,
-  BookOpen
+  BookOpen,
+  Paperclip,
+  FolderOpen,
+  BarChart3
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import DocumentList from './DocumentList';
@@ -24,6 +27,9 @@ import SettingsPanel from './SettingsPanel';
 import Dashboard from './Dashboard';
 import Login from './Login';
 import QRManager from './QRManager';
+import ShelfView from './ShelfView';
+import ReportsView from './ReportsView';
+import NotificationBell from './NotificationBell';
 import ScannedQRView from './ScannedQRView';
 import UserGuide from './UserGuide';
 import { motion, AnimatePresence } from 'motion/react';
@@ -32,19 +38,20 @@ import { apiService } from '../services/apiService';
 export default function Layout() {
   const [user, setUser] = useState<any>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'all' | 'outgoing' | 'incoming' | 'add_outgoing' | 'add_incoming' | 'qr_manager' | 'settings' | 'guide'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'all' | 'outgoing' | 'incoming' | 'other' | 'add_outgoing' | 'add_incoming' | 'add_other' | 'shelves' | 'reports' | 'qr_manager' | 'settings' | 'guide'>('dashboard');
   const [searchQuery, setSearchQuery] = useState('');
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [editingDoc, setEditingDoc] = useState<any>(null);
-  const [scannedQR, setScannedQR] = useState<{ type: 'location' | 'folder' | 'storage_location'; id: string } | null>(null);
+  const [docTypes, setDocTypes] = useState<DocumentTypeConfig[]>([]);
+  const [scannedQR, setScannedQR] = useState<{ type: 'location' | 'folder' | 'storage_location' | 'document'; id: string } | null>(null);
 
   useEffect(() => {
     // Check for QR parameters in URL first
     const params = new URLSearchParams(window.location.search);
     const type = params.get('qrType');
     const id = params.get('qrId');
-    if ((type === 'location' || type === 'folder' || type === 'storage_location') && id) {
-      setScannedQR({ type: type as 'location' | 'folder' | 'storage_location', id });
+    if ((type === 'location' || type === 'folder' || type === 'storage_location' || type === 'document') && id) {
+      setScannedQR({ type: type as 'location' | 'folder' | 'storage_location' | 'document', id });
     }
 
     const storedUser = localStorage.getItem('user');
@@ -53,10 +60,27 @@ export default function Layout() {
     }
     setIsAuthReady(true);
     const unsubscribeSettings = subscribeToSettings(setSettings);
+    const unsubscribeTypes = subscribeToDocumentTypes(setDocTypes);
     return () => {
       unsubscribeSettings();
+      unsubscribeTypes();
     };
   }, []);
+
+  // Keep the browser tab title & favicon in sync with the configured branding
+  useEffect(() => {
+    if (!settings) return;
+    document.title = settings.appName || 'Văn Thư Pro';
+    if (settings.logoUrl) {
+      let link = document.querySelector<HTMLLinkElement>("link[rel~='icon']");
+      if (!link) {
+        link = document.createElement('link');
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      link.href = apiService.getFileUrl(settings.logoUrl);
+    }
+  }, [settings]);
 
   const handleLogin = (userData: any) => {
     setUser(userData);
@@ -90,11 +114,16 @@ export default function Layout() {
 
   const handleEdit = (doc: any) => {
     setEditingDoc(doc);
-    setActiveTab(doc.type === 'VAN_BAN_DEN' ? 'add_incoming' : 'add_outgoing');
+    const docType = docTypes.find(t => t.id === doc.type);
+    if (docType?.requiresNumber === false) {
+      setActiveTab('add_other');
+    } else {
+      setActiveTab(doc.type === 'VAN_BAN_DEN' ? 'add_incoming' : 'add_outgoing');
+    }
   };
 
   const handleTabChange = (tab: any) => {
-    if (tab !== 'add_outgoing' && tab !== 'add_incoming') setEditingDoc(null);
+    if (tab !== 'add_outgoing' && tab !== 'add_incoming' && tab !== 'add_other') setEditingDoc(null);
     setActiveTab(tab);
   };
 
@@ -129,8 +158,12 @@ export default function Layout() {
     { id: 'all', label: 'Tất cả văn bản', icon: FileText },
     { id: 'outgoing', label: 'Văn bản đi', icon: ArrowUpRight },
     { id: 'incoming', label: 'Văn bản đến', icon: ArrowDownLeft },
+    { id: 'other', label: 'Tài liệu khác', icon: Paperclip },
+    { id: 'shelves', label: 'Kệ hồ sơ', icon: FolderOpen },
+    { id: 'reports', label: 'Báo cáo', icon: BarChart3 },
     { id: 'add_outgoing', label: 'Thêm văn bản đi', icon: Plus },
     { id: 'add_incoming', label: 'Thêm văn bản đến', icon: Plus },
+    { id: 'add_other', label: 'Thêm tài liệu khác', icon: Plus },
     { id: 'qr_manager', label: 'Quản lý Mã QR', icon: QrCode },
     { id: 'guide', label: 'Hướng dẫn sử dụng', icon: BookOpen },
     // Nhân viên has full rights over their own department (types, storage
@@ -206,10 +239,7 @@ export default function Layout() {
           </div>
 
           <div className="flex items-center gap-6 ml-8">
-            <button className="relative p-2 text-slate-400 hover:text-slate-600 transition-colors">
-              <Bell className="w-5 h-5" />
-              <span className="absolute top-2 right-2 w-2 h-2 bg-red-500 rounded-full border-2 border-white" />
-            </button>
+            <NotificationBell onOpenDocument={handleEdit} />
             
             <div className="h-8 w-px bg-slate-100" />
 
@@ -244,6 +274,7 @@ export default function Layout() {
               {activeTab === 'all' && <DocumentList searchQuery={searchQuery} onEdit={handleEdit} typeFilter="ALL" />}
               {activeTab === 'outgoing' && <DocumentList searchQuery={searchQuery} onEdit={handleEdit} typeFilter="OUTGOING" />}
               {activeTab === 'incoming' && <DocumentList searchQuery={searchQuery} onEdit={handleEdit} typeFilter="VAN_BAN_DEN" />}
+              {activeTab === 'other' && <DocumentList searchQuery={searchQuery} onEdit={handleEdit} typeFilter="OTHER" />}
               {activeTab === 'add_outgoing' && <DocumentForm 
                 onSuccess={() => {
                   setEditingDoc(null);
@@ -259,6 +290,16 @@ export default function Layout() {
                 initialData={editingDoc}
                 defaultType="VAN_BAN_DEN"
               />}
+              {activeTab === 'add_other' && <DocumentForm
+                onSuccess={() => {
+                  setEditingDoc(null);
+                  setActiveTab('other');
+                }}
+                initialData={editingDoc}
+                onlyOtherTypes
+              />}
+              {activeTab === 'shelves' && <ShelfView onEdit={handleEdit} />}
+              {activeTab === 'reports' && <ReportsView />}
               {activeTab === 'qr_manager' && <QRManager />}
               {activeTab === 'settings' && <SettingsPanel />}
               {activeTab === 'guide' && <UserGuide />}

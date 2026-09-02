@@ -3,6 +3,7 @@ import { subscribeToSettings } from '../services/settingsService';
 import { subscribeToDocuments } from '../services/documentService';
 import { subscribeToStorageLocations } from '../services/storageLocationService';
 import { SystemSettings, Document, StorageFolder, StorageLocationNode } from '../types';
+import { toLocationArray } from '../lib/utils';
 import {
   QrCode,
   MapPin,
@@ -17,10 +18,12 @@ import {
   FileText,
   Warehouse,
   Archive,
-  Info
+  Info,
+  Lock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import QRCodeStyling from 'qr-code-styling';
+import FolderCoverSheetModal from './FolderCoverSheetModal';
 
 export default function QRManager() {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -36,6 +39,7 @@ export default function QRManager() {
     payload: string;
     subText?: string;
   } | null>(null);
+  const [coverSheetFolder, setCoverSheetFolder] = useState<StorageFolder | null>(null);
 
   useEffect(() => {
     const unsubSettings = subscribeToSettings(setSettings);
@@ -87,7 +91,7 @@ export default function QRManager() {
   };
 
   const getDocsInFolder = (folder: StorageFolder) => {
-    return documents.filter(d => d.digitalLocation === folder.id || d.physicalLocation === folder.physicalLocation);
+    return documents.filter(d => toLocationArray(d.digitalLocation).includes(folder.id) || d.physicalLocation === folder.physicalLocation);
   };
 
   return (
@@ -278,7 +282,14 @@ export default function QRManager() {
                       <Folder className="w-5 h-5" />
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-800 group-hover:text-emerald-600 transition-colors text-sm truncate" title={f.name}>{f.name}</h3>
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="font-bold text-slate-800 group-hover:text-emerald-600 transition-colors text-sm truncate" title={f.name}>{f.name}</h3>
+                        {f.closedAt && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md shrink-0 text-amber-700 bg-amber-50 flex items-center gap-1">
+                            <Lock className="w-2.5 h-2.5" /> Đã đóng
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[10px] text-slate-400 font-semibold tracking-wide uppercase mt-1 flex items-center gap-1">
                         <MapPin className="w-3.5 h-3.5 text-slate-400" />
                         {f.physicalLocation}
@@ -287,8 +298,8 @@ export default function QRManager() {
 
                     <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-50">
                       <div className="bg-slate-50 rounded-xl p-2.5 text-center">
-                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">ID Thư mục</span>
-                        <span className="text-[10px] font-mono font-bold text-slate-600 truncate block" title={f.id}>{f.id}</span>
+                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">Mã hồ sơ</span>
+                        <span className="text-[10px] font-mono font-bold text-slate-600 truncate block" title={f.id}>{f.code || f.id}</span>
                       </div>
                       <div className="bg-slate-50 rounded-xl p-2.5 text-center">
                         <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">Tổng văn bản</span>
@@ -297,19 +308,28 @@ export default function QRManager() {
                     </div>
                   </div>
 
-                  <button
-                    onClick={() => setSelectedItem({
-                      type: 'folder',
-                      id: f.id,
-                      name: f.name,
-                      payload: qrPayload,
-                      subText: `Vị trí: ${f.physicalLocation}`
-                    })}
-                    className="w-full py-2.5 bg-emerald-50 text-emerald-600 hover:bg-emerald-600 hover:text-white transition-all rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-50/10"
-                  >
-                    <QrCode className="w-4 h-4" />
-                    Tạo nhãn & In QR
-                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => setSelectedItem({
+                        type: 'folder',
+                        id: f.id,
+                        name: f.name,
+                        payload: qrPayload,
+                        subText: `Vị trí: ${f.physicalLocation}`
+                      })}
+                      className="py-2.5 bg-emerald-50 text-emerald-600 hover:bg-emerald-600 hover:text-white transition-all rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-50/10"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      In QR
+                    </button>
+                    <button
+                      onClick={() => setCoverSheetFolder(f)}
+                      className="py-2.5 bg-slate-100 text-slate-600 hover:bg-slate-900 hover:text-white transition-all rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm shadow-slate-50/10"
+                    >
+                      <Printer className="w-4 h-4" />
+                      In bìa hồ sơ
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -327,13 +347,25 @@ export default function QRManager() {
       {/* Print & View QR Modal */}
       <AnimatePresence>
         {selectedItem && (
-          <QRPrintModal 
-            item={selectedItem} 
+          <QRPrintModal
+            item={selectedItem}
             orgName={settings?.orgName || 'VĂN THƯ PRO'}
-            onClose={() => setSelectedItem(null)} 
+            onClose={() => setSelectedItem(null)}
           />
         )}
       </AnimatePresence>
+
+      {coverSheetFolder && (
+        <FolderCoverSheetModal
+          folder={coverSheetFolder}
+          documents={getDocsInFolder(coverSheetFolder)}
+          orgName={settings?.orgName}
+          appName={settings?.appName}
+          logoUrl={settings?.logoUrl}
+          qrPayload={`${window.location.origin}/?qrType=folder&qrId=${encodeURIComponent(coverSheetFolder.id)}`}
+          onClose={() => setCoverSheetFolder(null)}
+        />
+      )}
     </div>
   );
 }

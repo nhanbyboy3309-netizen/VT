@@ -5,7 +5,7 @@
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
-    "dev": "tsx backend/server.ts",
+    "dev": "tsx --env-file-if-exists=.env backend/server.ts",
     "build": "vite build",
     "build:backend": "esbuild backend/server.ts --bundle --platform=node --target=node22 --outfile=backend/server.js --external:sqlite3 --external:bcryptjs --format=cjs",
     "preview": "vite preview",
@@ -31,8 +31,7 @@
     "win": {
       "target": "nsis",
       "requestedExecutionLevel": "requireAdministrator",
-      "verifyUpdateCodeSignature": false,
-      "publisherName": "Document Manager"
+      "verifyUpdateCodeSignature": false
     },
     "nsis": {
       "oneClick": false,
@@ -56,6 +55,8 @@
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "multer": "^2.1.1",
+    "pdf-lib": "^1.17.1",
+    "pdf-parse": "^2.4.5",
     "qr-code-styling": "^1.9.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

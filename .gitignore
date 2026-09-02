@@ -11,3 +11,6 @@ coverage/
 # hashes) and uploaded/scanned files. Never source-controlled.
 database/
 storage/
+
+# Tesseract OCR language model — downloaded/cached on first OCR run.
+*.traineddata
