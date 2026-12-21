@@ -32,6 +32,7 @@ interface DBData {
   storage_locations: any[];
   departments: any[];
   edit_requests: any[];
+  destruction_records: any[];
 }
 
 const DEFAULT_DATA: DBData = {
@@ -42,7 +43,8 @@ const DEFAULT_DATA: DBData = {
   document_types: [],
   storage_locations: [],
   departments: [],
-  edit_requests: []
+  edit_requests: [],
+  destruction_records: []
 };
 
 // Seed admin user
@@ -128,7 +130,8 @@ class JSONDatabase {
           document_types: parsed.document_types || [],
           storage_locations: parsed.storage_locations || [],
           departments: parsed.departments || [],
-          edit_requests: parsed.edit_requests || []
+          edit_requests: parsed.edit_requests || [],
+          destruction_records: parsed.destruction_records || []
         };
         // Ensure initial admin and types exist if they were empty
         if (this.data.users.length === 0) {
@@ -229,8 +232,41 @@ class JSONDatabase {
           physical_destroyed: false,
           physical_destroyed_at: null,
           physical_destroyed_by: null,
+          signer_name: payload.signer_name,
+          signer_title: payload.signer_title,
+          content_resolved: false,
+          content_resolved_at: null,
+          content_resolved_by: null,
+          assigned_to_user_id: payload.assigned_to_user_id || null,
+          processing_deadline: payload.processing_deadline || null,
+          directive: payload.directive,
+          handovers: payload.handovers || [],
+          digitized_by_ai: payload.digitized_by_ai || false,
+          ai_verified: payload.ai_verified || false,
+          ai_verified_by: payload.ai_verified_by || null,
+          ai_verified_at: payload.ai_verified_at || null,
+          destruction_record_id: payload.destruction_record_id || null,
+          locked_by_id: null,
+          locked_by_name: null,
+          locked_at: null,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
+        });
+        lastID = id;
+        changes = 1;
+        this.save();
+      } else if (lowerQuery.startsWith('insert into destruction_records')) {
+        const id = Math.max(0, ...this.data.destruction_records.map(r => r.id)) + 1;
+        const payload = actualParams[0] || {};
+        this.data.destruction_records.push({
+          id,
+          record_number: payload.record_number,
+          date: payload.date,
+          reason: payload.reason,
+          council_members: payload.council_members || [],
+          document_ids: payload.document_ids || [],
+          created_by: payload.created_by || null,
+          created_at: new Date().toISOString()
         });
         lastID = id;
         changes = 1;
@@ -291,7 +327,8 @@ class JSONDatabase {
           storage_path: payload.storage_path,
           id_syntax: payload.id_syntax,
           last_sequence: payload.last_sequence || 0,
-          department_id: payload.department_id || null
+          department_id: payload.department_id || null,
+          requires_number: payload.requires_number !== false
         };
         const existingIdx = this.data.document_types.findIndex(d => d.id === row.id);
         if (existingIdx !== -1) {
@@ -564,6 +601,8 @@ class JSONDatabase {
         }));
       } else if (lowerQuery.startsWith('select * from departments')) {
         rows = this.data.departments;
+      } else if (lowerQuery.startsWith('select * from destruction_records')) {
+        rows = this.data.destruction_records;
       } else if (lowerQuery.startsWith('select r.*, u.full_name as requested_by_name, d.title as doc_title, d.number as doc_number from edit_requests')) {
         rows = [...this.data.edit_requests]
           .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())

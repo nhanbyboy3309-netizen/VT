@@ -66,7 +66,21 @@ export class DocumentRepository {
         partner_abbreviation: doc.partnerAbbreviation,
         physical_destroyed: false,
         physical_destroyed_at: null,
-        physical_destroyed_by: null
+        physical_destroyed_by: null,
+        signer_name: doc.signerName,
+        signer_title: doc.signerTitle,
+        content_resolved: false,
+        content_resolved_at: null,
+        content_resolved_by: null,
+        assigned_to_user_id: doc.assignedToUserId || null,
+        processing_deadline: doc.processingDeadline || null,
+        directive: doc.directive,
+        digitized_by_ai: doc.digitizedByAI || false,
+        ai_verified: doc.aiVerified || false,
+        ai_verified_by: doc.aiVerifiedBy || null,
+        ai_verified_at: doc.aiVerifiedAt || null,
+        viewer_user_ids: doc.viewerUserIds || [],
+        viewer_department_ids: doc.viewerDepartmentIds || []
       };
 
       db.run('INSERT INTO documents', [payload], function(err) {
@@ -97,7 +111,24 @@ export class DocumentRepository {
         partnerAbbreviation: 'partner_abbreviation',
         physicalDestroyed: 'physical_destroyed',
         physicalDestroyedAt: 'physical_destroyed_at',
-        physicalDestroyedBy: 'physical_destroyed_by'
+        physicalDestroyedBy: 'physical_destroyed_by',
+        signerName: 'signer_name',
+        signerTitle: 'signer_title',
+        contentResolved: 'content_resolved',
+        contentResolvedAt: 'content_resolved_at',
+        contentResolvedBy: 'content_resolved_by',
+        assignedToUserId: 'assigned_to_user_id',
+        processingDeadline: 'processing_deadline',
+        digitizedByAI: 'digitized_by_ai',
+        aiVerified: 'ai_verified',
+        aiVerifiedBy: 'ai_verified_by',
+        aiVerifiedAt: 'ai_verified_at',
+        destructionRecordId: 'destruction_record_id',
+        lockedById: 'locked_by_id',
+        lockedByName: 'locked_by_name',
+        lockedAt: 'locked_at',
+        viewerUserIds: 'viewer_user_ids',
+        viewerDepartmentIds: 'viewer_department_ids'
       };
 
       for (const [key, value] of Object.entries(doc)) {
@@ -155,9 +186,64 @@ function mapDocumentRow(row: any) {
     physicalDestroyed: !!row.physical_destroyed,
     physicalDestroyedAt: row.physical_destroyed_at || null,
     physicalDestroyedBy: row.physical_destroyed_by || null,
+    signerName: row.signer_name,
+    signerTitle: row.signer_title,
+    contentResolved: !!row.content_resolved,
+    contentResolvedAt: row.content_resolved_at || null,
+    contentResolvedBy: row.content_resolved_by || null,
+    assignedToUserId: row.assigned_to_user_id || null,
+    processingDeadline: row.processing_deadline || null,
+    directive: row.directive,
+    handovers: row.handovers || [],
+    digitizedByAI: !!row.digitized_by_ai,
+    aiVerified: !!row.ai_verified,
+    aiVerifiedBy: row.ai_verified_by || null,
+    aiVerifiedAt: row.ai_verified_at || null,
+    destructionRecordId: row.destruction_record_id || null,
+    lockedById: row.locked_by_id || null,
+    lockedByName: row.locked_by_name || null,
+    lockedAt: row.locked_at || null,
+    viewerUserIds: row.viewer_user_ids || [],
+    viewerDepartmentIds: row.viewer_department_ids || [],
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+export class DestructionRecordRepository {
+  static async getAll() {
+    return new Promise((resolve, reject) => {
+      db.all('SELECT * FROM destruction_records', [], (err, rows: any[]) => {
+        if (err) reject(err);
+        else resolve(rows.map(r => ({
+          id: r.id,
+          recordNumber: r.record_number,
+          date: r.date,
+          reason: r.reason,
+          councilMembers: r.council_members || [],
+          documentIds: r.document_ids || [],
+          createdBy: r.created_by || null,
+          createdAt: r.created_at
+        })).sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+      });
+    });
+  }
+
+  static async create(data: any) {
+    return new Promise((resolve, reject) => {
+      db.run('INSERT INTO destruction_records', [{
+        record_number: data.recordNumber,
+        date: data.date,
+        reason: data.reason,
+        council_members: data.councilMembers,
+        document_ids: data.documentIds,
+        created_by: data.createdBy
+      }], function(err) {
+        if (err) reject(err);
+        else resolve(this.lastID);
+      });
+    });
+  }
 }
 
 export class UserRepository {
@@ -302,7 +388,8 @@ export class DocumentTypeRepository {
             storagePath: row.storage_path,
             idSyntax: row.id_syntax,
             lastSequence: row.last_sequence,
-            departmentId: row.department_id || null
+            departmentId: row.department_id || null,
+            requiresNumber: row.requires_number !== false
           }));
           resolve(mapped);
         }
@@ -320,7 +407,8 @@ export class DocumentTypeRepository {
         storage_path: type.storagePath,
         id_syntax: type.idSyntax,
         last_sequence: type.lastSequence || 0,
-        department_id: type.departmentId || null
+        department_id: type.departmentId || null,
+        requires_number: type.requiresNumber !== false
       };
       db.run('INSERT INTO document_types', [payload], function(err) {
         if (err) reject(err);
@@ -340,7 +428,8 @@ export class DocumentTypeRepository {
         storagePath: 'storage_path',
         idSyntax: 'id_syntax',
         lastSequence: 'last_sequence',
-        departmentId: 'department_id'
+        departmentId: 'department_id',
+        requiresNumber: 'requires_number'
       };
 
       for (const [key, dbKey] of Object.entries(mapping)) {
