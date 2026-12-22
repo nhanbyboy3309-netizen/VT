@@ -13,11 +13,7 @@ interface Props {
 export default function QRCodeModal({ document, onClose }: Props) {
   if (!document) return null;
 
-  const qrData = JSON.stringify({
-    id: document.id,
-    number: document.number,
-    url: document.fileUrl ? apiService.getFileUrl(document.fileUrl) : ''
-  });
+  const qrData = `${window.location.origin}/?qrType=document&qrId=${encodeURIComponent(String(document.id))}`;
 
   return (
     <AnimatePresence>

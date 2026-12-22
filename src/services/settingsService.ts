@@ -64,6 +64,24 @@ export const updateStorageFolder = async (id: string, data: Partial<StorageFolde
   return await response.json();
 };
 
+export const closeStorageFolder = async (id: string) => {
+  const response = await fetch(`${apiService.API_URL}/settings/storage-folders/${id}/close`, {
+    method: 'POST',
+    headers: getHeaders()
+  });
+  if (!response.ok) throw new Error((await response.json()).message || 'Không thể đóng hồ sơ');
+  return await response.json();
+};
+
+export const reopenStorageFolder = async (id: string) => {
+  const response = await fetch(`${apiService.API_URL}/settings/storage-folders/${id}/reopen`, {
+    method: 'POST',
+    headers: getHeaders()
+  });
+  if (!response.ok) throw new Error((await response.json()).message || 'Không thể mở lại hồ sơ');
+  return await response.json();
+};
+
 export const deleteStorageFolder = async (id: string) => {
   const response = await fetch(`${apiService.API_URL}/settings/storage-folders/${id}`, {
     method: 'DELETE',

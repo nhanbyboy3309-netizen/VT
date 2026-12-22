@@ -27,8 +27,14 @@ export function canViewDocument(user: any, doc: any) {
   if (doc.departmentId) {
     return doc.departmentId === user.departmentId;
   }
-  // Company-wide doc: only the employee who registered/took the number sees it.
-  return doc.createdBy === user.id;
+  // Company-wide doc: only the employee who registered/took the number sees
+  // it, plus anyone Admin has explicitly granted view access to — e.g. an
+  // AI-digitized document, which has no creator at all (digitize.ts leaves
+  // createdBy null) until Admin reviews and assigns it to the right people.
+  if (doc.createdBy === user.id) return true;
+  if (Array.isArray(doc.viewerUserIds) && doc.viewerUserIds.includes(user.id)) return true;
+  if (user.departmentId && Array.isArray(doc.viewerDepartmentIds) && doc.viewerDepartmentIds.includes(user.departmentId)) return true;
+  return false;
 }
 
 export function canCreateWithType(user: any, docType: any) {
@@ -51,6 +57,38 @@ export function canEditDocument(user: any, doc: any, editWindowHours: number) {
     return ownsDepartment(user, doc.departmentId);
   }
   return doc.createdBy === user.id && isEditWindowOpen(doc, editWindowHours);
+}
+
+// Attaching the scanned hard copy is what completes a document (see
+// isCompletable below), and that action has a narrower rule than general
+// editing: a department document stays self-service for its own staff, but
+// the admin-managed shared/company pool requires Admin specifically —
+// matching who actually holds the physical stamp for company-wide
+// correspondence (the "đối chiếu > đóng dấu > scan" step in the paper
+// process).
+export function canCompleteDocument(user: any, doc: any) {
+  if (isAdmin(user)) return true;
+  if (doc?.departmentId) return ownsDepartment(user, doc.departmentId);
+  return false;
+}
+
+// Marking an incoming document's content as resolved (the actual request in
+// the letter has been acted upon) is a different action from completing it
+// (canCompleteDocument, which is about filing the stamped hard copy) — the
+// specifically assigned handler, the owning department, or Admin may do it.
+export function canResolveContent(user: any, doc: any) {
+  if (isAdmin(user)) return true;
+  if (doc.assignedToUserId && doc.assignedToUserId === user.id) return true;
+  if (doc.departmentId) return ownsDepartment(user, doc.departmentId);
+  return false;
+}
+
+// Assigning a handler, deadline, or leadership directive to an incoming
+// document — same rule as editing it generally.
+export function canAssignDocument(user: any, doc: any) {
+  if (isAdmin(user)) return true;
+  if (doc.departmentId) return ownsDepartment(user, doc.departmentId);
+  return doc.createdBy === user.id;
 }
 
 export function canDeleteDocument(user: any, doc: any) {
@@ -145,8 +183,12 @@ export function canManageStorageFolder(user: any, folder: any) {
 
 export function canViewStorageFolder(user: any, folder: any) {
   if (isAdmin(user)) return true;
-  if (!folder?.departmentId) return true; // shared/company-wide folder is visible to everyone
-  return folder.departmentId === user?.departmentId;
+  if (folder?.departmentId) return folder.departmentId === user?.departmentId;
+  // Shared/company-wide folder: admin-only unless explicitly whitelisted —
+  // unlike every other "shared" entity in this file, a hồ sơ công việc
+  // dossier is NOT visible to every department by default.
+  const allowed = folder?.allowedDepartmentIds;
+  return !!allowed && allowed.includes(user?.departmentId);
 }
 
 // ISO 15489 retention/disposition: the retention clock starts at dateIssued

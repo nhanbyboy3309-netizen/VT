@@ -1,6 +1,7 @@
 node_modules/
 build/
 dist/
+dist-electron/
 coverage/
 .DS_Store
 *.log
@@ -11,3 +12,9 @@ coverage/
 # hashes) and uploaded/scanned files. Never source-controlled.
 database/
 storage/
+
+# Tesseract OCR language model — downloaded/cached on first OCR run.
+*.traineddata
+
+# Windows Service (NSSM) logs — see scripts/install-service.ps1.
+logs/

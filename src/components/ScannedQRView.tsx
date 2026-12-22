@@ -17,7 +17,7 @@ import {
 import { motion } from 'motion/react';
 
 interface Props {
-  qrType: 'location' | 'folder' | 'storage_location';
+  qrType: 'location' | 'folder' | 'storage_location' | 'document';
   qrId: string;
   onClose: () => void;
   onNavigateToDocument?: (docId: number) => void;
@@ -80,7 +80,7 @@ export default function ScannedQRView({ qrType, qrId, onClose, onNavigateToDocum
             <div>
               <span className="text-[10px] uppercase font-bold tracking-widest text-blue-600 block">Thông tin quét vật lý</span>
               <h2 className="text-base font-extrabold text-slate-800">
-                {qrType === 'location' ? 'Tra cứu Kệ / Kho' : qrType === 'storage_location' ? 'Tra cứu vị trí lưu trữ' : 'Tra cứu Thư mục hồ sơ'}
+                {qrType === 'location' ? 'Tra cứu Kệ / Kho' : qrType === 'storage_location' ? 'Tra cứu vị trí lưu trữ' : qrType === 'document' ? 'Tra cứu văn bản' : 'Tra cứu Thư mục hồ sơ'}
               </h2>
             </div>
           </div>
@@ -126,11 +126,18 @@ export default function ScannedQRView({ qrType, qrId, onClose, onNavigateToDocum
                         ? 'Khu vực lưu trữ'
                         : qrType === 'storage_location'
                           ? (['Kho', 'Tủ', 'Ngăn/Hộc'][data.breadcrumb?.length || 0] || 'Vị trí')
-                          : 'Thư mục vật lý'}
+                          : qrType === 'document'
+                            ? 'Văn bản'
+                            : 'Thư mục vật lý'}
                     </span>
                     {qrType === 'folder' && (
                       <span className="text-[10px] font-bold tracking-wider uppercase px-2.5 py-0.5 bg-slate-700 text-slate-300 rounded-md">
                         {data.physicalLocation}
+                      </span>
+                    )}
+                    {qrType === 'document' && (
+                      <span className="text-[10px] font-bold tracking-wider uppercase px-2.5 py-0.5 bg-slate-700 text-slate-300 rounded-md font-mono">
+                        {data.number}
                       </span>
                     )}
                     {qrType === 'storage_location' && data.breadcrumb?.map((crumb: any) => (
@@ -145,7 +152,9 @@ export default function ScannedQRView({ qrType, qrId, onClose, onNavigateToDocum
                       ? 'Quét từ tem mã vạch dán trên kệ, khay hoặc khu vực kho vật lý.'
                       : qrType === 'storage_location'
                         ? 'Quét từ tem mã vạch dán trên vị trí lưu trữ vật lý.'
-                        : `Thư mục lưu trữ tài liệu thực tế thuộc vị trí: ${data.physicalLocation}.`}
+                        : qrType === 'document'
+                          ? 'Quét từ mã QR gắn trên văn bản hoặc bìa hồ sơ.'
+                          : `Thư mục lưu trữ tài liệu thực tế thuộc vị trí: ${data.physicalLocation}.`}
                   </p>
                 </div>
 
@@ -260,7 +269,11 @@ export default function ScannedQRView({ qrType, qrId, onClose, onNavigateToDocum
                   <div className="flex items-center gap-2">
                     <FileText className="w-4 h-4 text-blue-600" />
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                      {qrType === 'location' || qrType === 'storage_location' ? 'Tất cả văn bản tại vị trí này' : 'Các văn bản nằm trong thư mục'}
+                      {qrType === 'location' || qrType === 'storage_location'
+                        ? 'Tất cả văn bản tại vị trí này'
+                        : qrType === 'document'
+                          ? 'Thông tin văn bản'
+                          : 'Các văn bản nằm trong thư mục'}
                     </h3>
                   </div>
 
